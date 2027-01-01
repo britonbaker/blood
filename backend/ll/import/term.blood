@@ -574,8 +574,9 @@ priv fn lli_lower_term(
                 if fctx.ret_noundef && !fctx.pending_facts.is_empty() && !lli_block_ends_with_musttail(f, blk) {
                     lli_flush_poison_sink(ctx, mut f, mut fctx, blk, sv)
                 }
+                let value = if lli_win64_half(ctx, rt) { lli_win64_pack_half(mut f, blk, sv) } else { sv }
                 let ps = f.pool.len().to_u32()
-                f.pool.push(sv.id)
+                f.pool.push(value.id)
                 let _ = backend.ir.emit0(mut f, blk, .Ret, .Void, 0, 0, ps, 1, backend.ir.NONE)
             } else {
                 let vs: Vec<backend.ir.Val> = []

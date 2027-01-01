@@ -444,6 +444,7 @@ priv fn lli_lower_func(
             let pty = m.sigs[sig_idx].params[sp_cursor].ty
             sp_cursor += 1
             let pv = lli_add_param(mut f, param_blk, pty, ctx.lex, def.body_start)?
+            if lli_win64_half(ctx, ptid) { pv = lli_win64_unpack_half(mut f, param_blk, pv) }
             if pnum != backend.ir.NONE {
                 lli_set_num_val_direct(mut fctx, pnum.to_u64(), .Scalar(pv))
             } else {
@@ -895,7 +896,16 @@ priv fn lli_register_global(mut ctx: ImportState, mut m: backend.ir.Module, star
     if m.find_func(name) is .Some(_) {
         fail lli_malformed_at(ctx.lex, start, "global '@$name' conflicts with function of the same name")
     }
+    if ctx.allow_win64cc && lv.dllimport {
+        // Imported data needs an extra load through the import address table.
+        fail lli_unsup(ctx.lex, "dllimport data on Win64")
+    }
     let g = backend.ir.Global.new(name, linkage, final_al, readonly, .Extern)
+    if ctx.allow_win64cc && lv.dllexport && has_init {
+        lli_coff_export(mut ctx, name)?
+        ctx.mod_state.coff_directives.push_str(",DATA")
+        g.retained = true
+    }
     g.tls = is_tls
     g.tls_model = tls_model
     g.addr_sig = !(has_unnamed_addr || (has_local_unnamed_addr && linkage.is_local()))
@@ -1115,6 +1125,9 @@ priv fn lli_register_func(
         return
     }
     let name = lli_decode_str(ctx.lex, name_tok, name_pos, "function name")?
+    if ctx.allow_win64cc && lv.dllexport && pf.is_def {
+        lli_coff_export(mut ctx, name)?
+    }
     if !pf.is_def && name.starts_with("llvm.") {
         return
     }
@@ -1123,6 +1136,7 @@ priv fn lli_register_func(
     let pinfo: Vec<LliParamInfo> = []
     let variadic = false
     let has_scalar_half = lli_ty_has_scalar_half(ctx.types, ret_tid)
+    let unpacked_half = has_scalar_half && !lli_win64_half(ctx, ret_tid)
     let next_unnamed: u64 = 0
     if lli_tag(ctx.lex, 0) != LLI_TAG_RPAREN {
         while true {
@@ -1131,7 +1145,10 @@ priv fn lli_register_func(
                 break
             }
             let ptid = lli_parse_ty(mut ctx)?
-            if lli_ty_has_scalar_half(ctx.types, ptid) { has_scalar_half = true }
+            if lli_ty_has_scalar_half(ctx.types, ptid) {
+                has_scalar_half = true
+                if !lli_win64_half(ctx, ptid) { unpacked_half = true }
+            }
             let pa = lli_parse_param_attrs(mut ctx)?
             let pname = ""
             let pnum: u32 = backend.ir.NONE
@@ -1178,6 +1195,7 @@ priv fn lli_register_func(
     lli_expect(mut ctx.lex, .RParen, "')' in function header")?
 
     let attrs = cc_attrs | ret_attrs
+    if ctx.allow_win64cc && lv.dllexport && pf.is_def { attrs |= backend.ir.FATTR_RETAINED }
     let fn_align: u32 = 0
     let speculatable = false
     let section: Option<str> = .None
@@ -1248,7 +1266,8 @@ priv fn lli_register_func(
     } else {
         link0
     }
-    if has_scalar_half && cc == .C && !linkage.is_local() {
+    if has_scalar_half && ctx.allow_win64cc { ctx.mod_state.va_abi_bound = true }
+    if unpacked_half && cc == .C && !linkage.is_local() {
         fail lli_unsup(ctx.lex, "scalar half in external C calling convention signature '@$name'")
     }
     if speculatable && (attrs & (backend.ir.FATTR_PURE_EXCEPT_TRAPS | backend.ir.FATTR_READNONE)) != 0 {
@@ -1297,7 +1316,7 @@ priv fn lli_register_func(
         }
     }
     let fid = m.declare_func(name, sid, linkage, attrs)
-    if has_scalar_half && cc == .C && linkage.is_local() {
+    if unpacked_half && cc == .C && linkage.is_local() {
         ctx.mod_state.local_half_c_funcs.push(fid)
     }
     if fn_align > m.funcs[fid.idx()].align {
@@ -1551,6 +1570,7 @@ priv fn lli_import_module(move src: str, name: str, opts: ImportOptions) -> back
     let has_triple = false
     let triple_pos: u64 = 0
     let has_va_abi_bound_meta = false
+    let linker_options: Option<u64> = .None
     let va_abi_bound_pos: u64 = 0
     let pending_globals: Vec<LliPendingGlobal> = []
     let pending_funcs: Vec<LliPendingFunc> = []
@@ -1562,6 +1582,9 @@ priv fn lli_import_module(move src: str, name: str, opts: ImportOptions) -> back
         if tag0 == LLI_TAG_EOF { break }
         if tag0 == LLI_TAG_SKIPPED_DI { ctx.lex.pos += 1; continue }
         if tag0 == LLI_TAG_META && lli_tag(ctx.lex, 1) == LLI_TAG_EQ {
+            if lli_tok_eq(ctx.lex, t0, "llvm.linker.options") {
+                linker_options = .Some(ctx.lex.pos + 2)
+            }
             if lli_tok_eq(ctx.lex, t0, LL_VA_ABI_BOUND_META) {
                 has_va_abi_bound_meta = true
                 va_abi_bound_pos = ctx.lex.pos
@@ -1759,6 +1782,7 @@ priv fn lli_import_module(move src: str, name: str, opts: ImportOptions) -> back
         ctx.mod_state.va_abi_bound = true
     }
     ctx.allow_x86_64_sysvcc = lli_is_x86_64_sysv(m.triple)
+    ctx.allow_win64cc = backend.ir.TargetAbi.from_triple(m.triple) == .Some(.X64Windows)
 
     // Precompute layouts and struct field offsets for all Pass-1 types.
     lli_precompute_ty_layouts(ctx.lex, mut ctx.types)
@@ -1816,6 +1840,10 @@ priv fn lli_import_module(move src: str, name: str, opts: ImportOptions) -> back
     }
     lli_emit_global_ctor_dtor_array(mut ctx, mut m, ctor_inits, false)?
     lli_emit_global_ctor_dtor_array(mut ctx, mut m, dtor_inits, true)?
+    if ctx.allow_win64cc {
+        if linker_options is .Some(start) { lli_coff_options(mut ctx, start)? }
+        lli_coff_emit_directives(mut ctx, mut m)
+    }
     lli_mark_used_globals(mut ctx, mut m, used_inits)?
 
     // Pass 4: lower function bodies.

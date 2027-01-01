@@ -1,0 +1,93 @@
+namespace backend.x64
+
+// The four argument slots are shared by both register classes. Slot i
+// is always at caller RSP + 8*i, including home space for register arguments.
+priv const WIN64_HOME_BYTES: u32 = 32
+priv const WIN64_EXTRA_GPRS: u64 = 0xC0 // RSI, RDI
+
+priv fn win64_arg_gpr(i: u64) -> u8 {
+    match i { 0 => RCX, 1 => RDX, 2 => R8, _ => R9 }
+}
+
+priv fn win64_clobbers() -> backend.codegen.PRegSet {
+    // Only the low 128 bits of XMM6..15 survive. Conservatively spill
+    // live SIMD values across calls since YMM aliases the same register.
+    backend.codegen.PRegSet { lo: SYSV_CLOBBERS_LO ^ WIN64_EXTRA_GPRS, hi: 0 }
+}
+
+priv fn win64_abi(
+    sig: backend.ir.Sig,
+    params: [backend.ir.Param],
+) -> AbiSig fails { backend.codegen.Error } {
+    if params.len() > X64_MAX_STACK_ARG_BYTES / 8 {
+        fail .Unsupported { item: "win64.abi", what: "stack argument area exceeds 2 GiB" }
+    }
+    let args = Vec.with_capacity<backend.codegen.ArgLoc>(params.len())
+    let has_sret = false
+    for i in 0..params.len() {
+        let p = params[i]
+        backend.codegen.check_abi_arg_ty(p.ty, "win64.abi", "win64: ")?
+        // Fast signatures are private to the module graph. Their grouped
+        // scalar pieces each get an ordinary slot, including across slot 4.
+        // A bare LLVM i128 is split across consecutive integer slots,
+        // even at the register/stack boundary. Clang lowers source-level
+        // aggregates and __int128 library calls to pointers beforehand.
+        let wide_hi = i != 0 && p.ty == .I64 && params[i - 1].ty == .I64 &&
+                      (params[i - 1].attrs & backend.ir.PATTR_GROUP_EVEN) != 0
+        if p.ty.is_vec() || (p.attrs & backend.ir.PATTR_BYVAL) != 0 ||
+           (sig.cc == .C && (p.attrs & backend.ir.PATTR_GROUP_CONT) != 0 && !wide_hi) {
+            fail .Unsupported { item: "win64.abi", what: "aggregate and vector arguments must be lowered to scalars or pointers" }
+        }
+        if (p.attrs & backend.ir.PATTR_SRET) != 0 {
+            if i != 0 || sig.params.is_empty() || p.ty != .Ptr {
+                fail .Unsupported { item: "win64.abi", what: "sret must be the first fixed pointer argument" }
+            }
+            has_sret = true
+        }
+        if i >= 4 {
+            args.push(.Stack { off: (8 * i).to_u32(), size: 8 })
+        } else if p.ty.is_float() {
+            args.push(.Reg(xmm_preg(i.to_u8())))
+        } else {
+            args.push(.Reg(gpr_preg(win64_arg_gpr(i))))
+        }
+    }
+    let rets: Vec<backend.codegen.PReg> = []
+    let gp: u64 = 0
+    let fp: u64 = 0
+    let has_ymm_ret = false
+    let wide_ret = sig.rets.len() == 2 && sig.rets[0] == .I64 && sig.rets[1] == .I64
+    for ty in sig.rets {
+        if ty == .Void { continue }
+        if has_sret || ty == .I128 || (sig.cc == .C && !rets.is_empty() && !wide_ret) {
+            fail .Unsupported { item: "win64.abi", what: "use an explicit sret pointer for aggregate returns" }
+        }
+        // BB's private fast layout can also return tuples between BB functions.
+        if ty.is_float() || ty.is_vec() {
+            if fp >= 4 { fail .Unsupported { item: "win64.abi", what: "too many SIMD results" } }
+            if ty_is_ymm(ty) { has_ymm_ret = true }
+            rets.push(xmm_preg(fp.to_u8()))
+            fp += 1
+        } else {
+            if gp >= 3 { fail .Unsupported { item: "win64.abi", what: "too many integer results" } }
+            rets.push(gpr_preg(x64_abi_gpr_ret(gp)))
+            gp += 1
+        }
+    }
+    AbiSig {
+        args: move args, rets: move rets,
+        stack_arg_bytes: if params.len() < 4 { WIN64_HOME_BYTES } else { (8 * params.len()).to_u32() },
+        max_stack_align: 16,
+        num_gp_args: if params.len() < 4 { params.len().to_u8() } else { 4 },
+        num_xmm_args: 0,
+        has_sret, has_ymm_arg: false, has_ymm_ret,
+        variadic: sig.variadic,
+        cc: if sig.cc == .C { .C } else { .Fast },
+    }
+}
+
+priv fn win64_call(sig: backend.ir.Sig, arg_tys: [backend.ir.Ty]) -> AbiSig fails { backend.codegen.Error } {
+    if arg_tys.len() == sig.params.len() { return win64_abi(sig, sig.params.view_of())? }
+    let ps = backend.codegen.expand_variadic_params(sig, arg_tys, "win64.abi", "win64: ")?
+    win64_abi(sig, ps.view_of())?
+}

@@ -1421,7 +1421,8 @@ priv fn lli_push_flat_params(ctx: ImportState, tid: u32, pa: LliParsedParamAttrs
         if it == .Void { return .Some(0) }
         let db: u32 = if it == .Ptr { pa.deref_bytes } else { 0 }
         let ptr_align_log2 = lli_param_ptr_align_log2(ctx.lex, it, pa)?
-        out.push(backend.ir.Param { ty: it, attrs: pa.attrs, byval_size: pa.byval_size, align_log2, ptr_align_log2, deref_bytes: db })
+        let abi_ty: backend.ir.Ty = if lli_win64_half(ctx, tid) { .F32 } else { it }
+        out.push(backend.ir.Param { ty: abi_ty, attrs: pa.attrs, byval_size: pa.byval_size, align_log2, ptr_align_log2, deref_bytes: db })
         return .Some(1)
     }
     let .Some(slots) = lli_abi_flatten(ctx, tid, LLI_MAX_FLAT_SIG)? else {
@@ -1439,7 +1440,7 @@ priv fn lli_push_flat_params(ctx: ImportState, tid: u32, pa: LliParsedParamAttrs
 priv fn lli_flat_ret_tys_into(ctx: ImportState, tid: u32, mut out: Vec<backend.ir.Ty>) -> bool fails { Error } {
     out.clear()
     if lli_to_ir_ty(ctx.types, tid) is .Some(it) {
-        if it != .Void { out.push(it) }
+        if it != .Void { out.push(if lli_win64_half(ctx, tid) { .F32 } else { it }) }
         return true
     }
     let .Some(slots) = lli_abi_flatten(ctx, tid, LLI_MAX_FLAT_SIG)? else {
@@ -2110,6 +2111,8 @@ priv struct LliLinkageVis {
     pub hidden: bool,
     pub dso_local: bool,
     pub appending: bool,
+    pub dllimport: bool,
+    pub dllexport: bool,
 }
 
 priv fn lli_parse_linkage_vis(mut cur: LliCursor) -> LliLinkageVis fails { Error } {
@@ -2145,13 +2148,14 @@ priv fn lli_parse_linkage_vis(mut cur: LliCursor) -> LliLinkageVis fails { Error
     } else {
         let _ = lli_eat_kw(mut cur, "default")
     }
-    let _ = lli_eat_kw(mut cur, "dllimport") || lli_eat_kw(mut cur, "dllexport")
+    let dllimport = lli_eat_kw(mut cur, "dllimport")
+    let dllexport = !dllimport && lli_eat_kw(mut cur, "dllexport")
     if lli_eat_kw(mut cur, "dso_local") {
         dso_local = true
     } else if lli_eat_kw(mut cur, "dso_preemptable") {
         dso_local = false
     }
-    LliLinkageVis { linkage: link, hidden, dso_local, appending }
+    LliLinkageVis { linkage: link, hidden, dso_local, appending, dllimport, dllexport }
 }
 
 priv fn lli_is_x86_64_sysv(triple: str) -> bool {
@@ -2179,6 +2183,10 @@ priv fn lli_parse_cconv(mut ctx: ImportState) -> (backend.ir.CallConv, u64) fail
         ctx.lex.pos += 1
         let n = lli_parse_u64_tok(mut ctx.lex)?
         if n == 0 { return (.C, 0) }
+        if n == 79 && ctx.allow_win64cc {
+            ctx.mod_state.va_abi_bound = true
+            return (.C, 0)
+        }
         if n == 78 {
             if !ctx.allow_x86_64_sysvcc {
                 fail lli_unsup(ctx.lex, "unsupported calling convention 'cc 78' for non-x86_64 SysV target")
@@ -2190,6 +2198,11 @@ priv fn lli_parse_cconv(mut ctx: ImportState) -> (backend.ir.CallConv, u64) fail
         fail lli_unsup(ctx.lex, "unsupported calling convention 'cc $n'")
     }
     if lli_tok_eq(ctx.lex, ct, "ccc") {
+        ctx.lex.pos += 1
+        return (.C, 0)
+    }
+    if ctx.allow_win64cc && lli_tok_eq(ctx.lex, ct, "win64cc") {
+        ctx.mod_state.va_abi_bound = true
         ctx.lex.pos += 1
         return (.C, 0)
     }

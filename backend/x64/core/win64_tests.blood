@@ -1,0 +1,69 @@
+namespace backend.x64
+
+test "Win64 shares integer and floating-point argument positions and reserves home space" {
+    let sig = backend.ir.Sig.simple(.C, [.I64, .F64, .Ptr, .F32, .I16, .F64], [.F64])
+    let abi = win64_abi(sig, sig.params.view_of())?
+    assert abi.args[0] == .Reg(gpr_preg(RCX))
+    assert abi.args[1] == .Reg(xmm_preg(XMM1))
+    assert abi.args[2] == .Reg(gpr_preg(R8))
+    assert abi.args[3] == .Reg(xmm_preg(XMM3))
+    assert abi.args[4] == .Stack { off: 32, size: 8 }
+    assert abi.args[5] == .Stack { off: 40, size: 8 }
+    assert abi.stack_arg_bytes == 48 && abi.max_stack_align == 16
+    assert abi.rets[0] == xmm_preg(XMM0)
+    let empty = backend.ir.Sig.simple(.C, [], [.I32])
+    let call = win64_call(empty, [])?
+    assert call.stack_arg_bytes == 32 && call.rets[0] == gpr_preg(RAX)
+    let sysv = classify_sig(sig)?
+    assert sysv.args[0] == .Reg(gpr_preg(RDI))
+    assert sysv.args[1] == .Reg(xmm_preg(XMM0))
+    assert sysv.stack_arg_bytes == 0
+}
+
+test "Win64 shifts user arguments after sret and expands variadic calls by position" {
+    let sig = backend.ir.Sig.new(.C, [
+        backend.ir.Param.with_attrs(.Ptr, backend.ir.PATTR_SRET),
+        backend.ir.Param.plain(.F32),
+    ], [])
+    let abi = win64_abi(sig, sig.params.view_of())?
+    assert abi.has_sret
+    assert abi.args[0] == .Reg(gpr_preg(RCX))
+    assert abi.args[1] == .Reg(xmm_preg(XMM1))
+    let v = backend.ir.Sig.simple(.C, [.Ptr], [.I32])
+    v.variadic = true
+    let call = win64_call(v, [.Ptr, .F64, .I64, .F64, .F64])?
+    assert call.variadic && call.stack_arg_bytes == 40
+    assert call.args[1] == .Reg(xmm_preg(XMM1))
+    assert call.args[2] == .Reg(gpr_preg(R8))
+    assert call.args[3] == .Reg(xmm_preg(XMM3))
+    assert call.args[4] == .Stack { off: 32, size: 8 }
+    assert !win64_clobbers().has(gpr_preg(RDI))
+    assert !win64_clobbers().has(gpr_preg(RSI))
+    assert win64_clobbers().has(gpr_preg(R11))
+}
+
+test "Win64 rejects ambiguous public aggregate layouts and invalid sret positions" {
+    let agg = backend.ir.Sig.simple(.C, [], [.I64, .F64])
+    assert (try win64_abi(agg, agg.params.view_of())) is .Err(.Unsupported)
+    let byval = backend.ir.Sig.new(.C, [backend.ir.Param.byval(16, 0, 0)], [])
+    assert (try win64_abi(byval, byval.params.view_of())) is .Err(.Unsupported)
+    let bad = backend.ir.Sig.new(.C, [
+        backend.ir.Param.plain(.Ptr),
+        backend.ir.Param.with_attrs(.Ptr, backend.ir.PATTR_SRET),
+    ], [])
+    assert (try win64_abi(bad, bad.params.view_of())) is .Err(.Unsupported)
+}
+
+test "Win64 incoming stack addresses include the return address and the complete prologue" {
+    let f = FrameLayout {
+        win64: true, use_fp: false, realign: false, has_dyn_alloca: false, stack_align: 16,
+        saved_regs: [RDI, RSI], saved_xmms: [], xmm_save_off: 0, xmm_save_stride: 16,
+        num_pushes: 2, out_arg_bytes: 32, spill_base: 0, spill_map: [], slot_offs: [],
+        va_rsa_off: 0, sub_rsp: 40, fp_to_sp: 56,
+    }
+    let arg5 = x64_em_in_arg_mem(f, 32)?
+    assert arg5 == Mem.base(RSP, 96)
+    f.use_fp = true
+    let arg6 = x64_em_in_arg_mem(f, 40)?
+    assert arg6 == Mem.base(RBP, 56)
+}

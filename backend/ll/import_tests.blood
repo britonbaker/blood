@@ -1673,7 +1673,7 @@ test "ImportOptions.target establishes effective ABI before lowering and rejects
     // Unsupported source triples fail loudly instead of being overwritten by opts.target.
     let bad_src: Vec<str> = [
         "riscv64-unknown-linux-gnu",
-        "x86_64-pc-windows-msvc",
+        "x86_64-pc-windows-gnu",
         "x86_64-unknown-linux-gnux32",
         "arm64-apple-darwinbogus",
     ]

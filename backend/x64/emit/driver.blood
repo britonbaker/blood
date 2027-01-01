@@ -1500,7 +1500,7 @@ priv fn x64_em_func_with_scratch(
     mut esc: X64EmitScratch,
 ) -> EmittedFunc fails { backend.codegen.Error } {
     let fl = x64_em_build_frame(lf, res)?
-    let trap_frame: Option<X64TrapFrame> = if x64_em_can_defer_trap_frame(lf, res, fl, spec) {
+    let trap_frame: Option<X64TrapFrame> = if !lf.win64 && x64_em_can_defer_trap_frame(lf, res, fl, spec) {
         let mode: X64TrapFrame = if fl.use_fp { .FramePtr } else { .Align }
         fl.use_fp = false
         fl.sub_rsp = 0
@@ -1529,12 +1529,12 @@ priv fn x64_em_func_with_scratch(
     let cfi_pos: u64 = 0
     let lines: Vec<backend.obj.LineRow> = []
 
-    let ct_plan: Option<Vec<bool>> = if nb > 3 { x64_em_plan_cold_trap_sw(lf, res, fl, spec) } else { .None }
-    let sw_plan: Option<X64SwPlan> = if ct_plan is .None { x64_em_plan_shrink_wrap(lf, res, fl, spec) } else { .None }
-    if sw_plan is .None && ct_plan is .None && nb <= 3 {
+    let ct_plan: Option<Vec<bool>> = if !lf.win64 && nb > 3 { x64_em_plan_cold_trap_sw(lf, res, fl, spec) } else { .None }
+    let sw_plan: Option<X64SwPlan> = if !lf.win64 && ct_plan is .None { x64_em_plan_shrink_wrap(lf, res, fl, spec) } else { .None }
+    if !lf.win64 && sw_plan is .None && ct_plan is .None && nb <= 3 {
         ct_plan = x64_em_plan_cold_trap_sw(lf, res, fl, spec)
     }
-    if trap_frame is .None && ct_plan is .None && x64_em_can_defer_trap_fp(lf, res, fl, spec) {
+    if !lf.win64 && trap_frame is .None && ct_plan is .None && x64_em_can_defer_trap_fp(lf, res, fl, spec) {
         fl = x64_em_build_frame_mode(lf, res, .DeferTrapFp)?
         trap_frame = .Some(.UnwindFramePtr)
         if lf.r11_allocatable && fl.sub_rsp >= 8192 {
@@ -1562,7 +1562,12 @@ priv fn x64_em_func_with_scratch(
     let pro_sp: X64PrologueSp = if min_size { .MinSize } else { .Plain }
     if sw_plan is .None && !has_ct {
         x64_em_prologue(mut a, fl, emit_cfi, pro_sp, mut cfi, mut cfi_pos)
-        if lf.has_va_start {
+        if lf.has_va_start && lf.win64 {
+            for i in lf.va_named_gp.to_u64()..4 {
+                let home = x64_em_in_arg_mem(fl, (8 * i).to_u32())?
+                a.mov_mr(.Q64, home, win64_arg_gpr(i))
+            }
+        } else if lf.has_va_start {
             let (rsa_b, rsa_d) = x64_em_va_rsa_mem(fl)?
             x64_em_save_va_regs(mut a, rsa_b, rsa_d, lf.va_named_gp, lf.va_named_fp)
         }
@@ -1613,7 +1618,7 @@ priv fn x64_em_func_with_scratch(
         fell_through: false,
         epilogue_lbl,
         epilogue_emitted: false,
-        emit_cfi,
+        emit_cfi: emit_cfi && !lf.win64,
         opt_size: lf.opt_size || spec.size_goal != .Speed,
         min_size,
         ct_remembered: false,

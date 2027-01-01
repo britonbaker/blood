@@ -592,6 +592,7 @@ pub enum IsaLevel {
 pub enum OsAbi {
     LinuxGnu,
     Darwin,
+    Windows,
 }
 
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -621,6 +622,7 @@ pub enum TlsModel {
 pub fn TlsModel.default_for(isa: IsaLevel, os: OsAbi, pic: bool) -> TlsModel {
     match os {
         .Darwin => .DarwinTlvp,
+        .Windows => .LocalExec,
         .LinuxGnu => match isa {
             .X64V3 => if pic { .GeneralDynamic } else { .InitialExec },
             .Arm64V8 => if pic { .TlsDesc } else { .InitialExec },
@@ -703,6 +705,7 @@ pub fn TargetSpec.x64_linux_default() -> TargetSpec {
 pub fn TargetSpec.validate_tls(spec: TargetSpec) fails { Error } {
     let ok = match spec.os {
         .Darwin => spec.tls_model == .DarwinTlvp,
+        .Windows => spec.isa == .X64V3 && spec.tls_model == .LocalExec,
         .LinuxGnu => match spec.isa {
             .X64V3 => spec.tls_model == .GeneralDynamic || spec.tls_model == .InitialExec || spec.tls_model == .LocalExec,
             .Arm64V8 => spec.tls_model == .TlsDesc || spec.tls_model == .InitialExec || spec.tls_model == .LocalExec,
@@ -718,6 +721,8 @@ pub fn TargetSpec.validate_tls(spec: TargetSpec) fails { Error } {
         }
         let target = if spec.os == .Darwin {
             "Darwin"
+        } else if spec.os == .Windows {
+            "x86-64 Windows"
         } else if spec.isa == .X64V3 {
             "x86-64 Linux"
         } else {
@@ -780,6 +785,7 @@ pub fn TargetSpec.with_pic(spec: TargetSpec, pic: bool) -> TargetSpec {
 
 /// Return true if a function with `func_attrs` should receive CFI and an `.eh_frame` FDE.
 pub fn TargetSpec.wants_eh_frame(spec: TargetSpec, func_attrs: u64) -> bool {
+    if spec.os == .Windows { return true }
     match spec.eh_frame {
         .Auto => spec.emit_debug_line || (func_attrs & backend.ir.FATTR_UWTABLE) != 0,
         .Always => true,
@@ -800,12 +806,12 @@ pub fn TargetSpec.for_func_eh_frame(spec: TargetSpec, func_attrs: u64) -> Target
 /// non-local spill slots across distinct values without `check_alloc`.
 @inline(always)
 pub fn TargetSpec.wants_tpde(spec: TargetSpec, has_returns_twice: bool) -> bool {
-    spec.use_tpde && !has_returns_twice
+    spec.use_tpde && !has_returns_twice && spec.os != .Windows
 }
 
 pub fn TargetSpec.write_key(spec: TargetSpec, mut out: Vec<u8>) {
     out.push(match spec.isa { .X64V3 => 1, .Arm64V8 => 2 })
-    out.push(match spec.os { .LinuxGnu => 0, .Darwin => 1 })
+    out.push(match spec.os { .LinuxGnu => 0, .Darwin => 1, .Windows => 2 })
     out.push(match spec.ra { .Fast => 0, .Ion => 2 })
     out.push(if spec.verify_ra { 1 } else { 0 })
     out.push(match spec.fp_mode { .All => 0, .Omit => 1, .NonLeaf => 2 })

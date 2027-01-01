@@ -26,7 +26,7 @@ pub struct ThinLinkedShard {
 /// conventions when TPDE is selected.
 pub fn thinlto_policy(options: Options) -> backend.opt.ThinLtoPolicy {
     let p = backend.opt.ThinLtoPolicy.for_options(options.opt)
-    if options.spec.use_tpde {
+    if options.spec.use_tpde || options.spec.os == .Windows {
         p.allow_custom_cc = false
         p.allow_cold_cc = false
     }

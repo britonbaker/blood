@@ -1,0 +1,49 @@
+namespace backend.ll
+
+test "Windows conventions are accepted only on Win64 and bind the imported module" {
+    let linux = "target triple = \"x86_64-unknown-linux-gnu\"\n"
+    let win = "target triple = \"x86_64-pc-windows-msvc\"\n"
+    let ccs: Vec<str> = ["cc 79", "win64cc"]
+    for cc in ccs {
+        let src = "define $cc i64 @id(i64 %a) {\n  ret i64 %a\n}\n"
+        let module = import_module("$win$src", "a")?
+        assert module.is_abi_bound()
+        assert module.check_retarget_abi(.X64Linux) == .Bound
+        assert (try import_module("$linux$src", "a")) is .Err(_)
+    }
+}
+
+test "COFF linker options reject unresolved node references and embedded NULs" {
+    let win = "target triple = \"x86_64-pc-windows-msvc\"\n"
+    let list = "!llvm.linker.options = !{!7}\n"
+    let bad = "!7 = !{!\"/include:s\\00x\"}\n"
+    assert (try import_module("$win$list", "missing")) is .Err(_)
+    assert (try import_module("$win$list$bad", "nul")) is .Err(_)
+}
+
+test "Win64 half payloads use XMM register carriers even for late parameters" {
+    let src = r#"
+target triple = "x86_64-pc-windows-msvc"
+declare half @roundtrip(i64, half)
+define i16 @bits(half %h) {
+entry:
+  %r = call half @roundtrip(i64 1, half %h)
+  %b = bitcast half %r to i16
+  ret i16 %b
+}
+"#
+    let m = import_module(src, "half")?
+    assert m.is_abi_bound()
+    let .Some(fid) = m.find_func("roundtrip") else { assert false; return }
+    let sig = m.sigs[m.funcs[fid.idx()].sig.idx()]
+    assert sig.params[1].ty == .F32 && sig.rets[0] == .F32
+    assert m.check_retarget_abi(.X64Linux) == .Bound
+}
+
+test "Win64 refuses unsupported imported data and ambiguous DLL export tokens" {
+    let win = "target triple = \"x86_64-pc-windows-msvc\"\n"
+    let data = "@g = external dllimport global i32\n"
+    let name = "@\"a /EXPORT:b\" = dllexport global i32 1\n"
+    assert (try import_module("$win$data", "import")) is .Err(_)
+    assert (try import_module("$win$name", "export")) is .Err(_)
+}

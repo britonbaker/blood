@@ -2727,7 +2727,7 @@ priv fn elf_t_check_reloc(kind: RelocKind) {
         .A64TlsDescLd64Lo12 => { want_a64 = .Some(563u32) }
         .A64TlsDescAddLo12 => { want_a64 = .Some(564u32) }
         .A64TlsDescCall => { want_a64 = .Some(569u32) }
-        .A64TlvpPage21 | .A64TlvpLo12 | .Subtractor64 => {}
+        .A64TlvpPage21 | .A64TlvpLo12 | .Subtractor64 | .X64Addr32Nb | .X64SecRel32 => {}
     }
     elf_t_assert_reloc(.X86_64, kind, want_x64)
     elf_t_assert_reloc(.AArch64, kind, want_a64)

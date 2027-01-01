@@ -51,6 +51,12 @@ test "Target.parse, triple, and default_spec" {
     assert Target.parse("x86_64-linux") == .Some(.X64Linux)
     assert Target.parse("x86_64-pc-linux-gnu") == .Some(.X64Linux)
     assert Target.parse("x64-linux") == .Some(.X64Linux)
+    assert Target.parse("x86_64-pc-windows-msvc") == .Some(.X64Windows)
+    assert Target.parse("x86_64-pc-windows-msvc19.33.0") == .Some(.X64Windows)
+    assert Target.parse("x86_64-windows") == .Some(.X64Windows)
+    assert Target.parse("x64-windows") == .Some(.X64Windows)
+    assert Target.parse("x86_64-pc-windows-gnu") is .None
+    assert Target.parse("arm64-pc-windows-msvc") is .None
     assert Target.parse("aarch64-linux") == .Some(.Arm64Linux)
     assert Target.parse("aarch64-linux-gnu") == .Some(.Arm64Linux)
     assert Target.parse("arm64-linux") == .Some(.Arm64Linux)
@@ -60,6 +66,11 @@ test "Target.parse, triple, and default_spec" {
     assert Target.parse("riscv64-linux") is .None
 
     assert Target.parse(Target.X64Linux.triple()) == .Some(.X64Linux)
+    assert Target.parse(Target.X64Windows.triple()) == .Some(.X64Windows)
+    let win = Target.X64Windows.default_spec(.O2)
+    assert win.os == .Windows && win.isa == .X64V3
+    assert win.wants_eh_frame(0)
+    assert !Options.for_embed(.X64Windows, .O0).spec.use_tpde
     assert Target.parse(Target.Arm64Linux.triple()) == .Some(.Arm64Linux)
     assert Target.parse(Target.Arm64Darwin.triple()) == .Some(.Arm64Darwin)
 
@@ -175,6 +186,8 @@ test "cache_key is deterministic and sensitive to all framed inputs" {
     let raw0 = b"module demo\n"
     let k0 = cache_key(d0, o0, 2, ik0, raw0)
     assert drv_t_digest_eq(cache_key(d0, o0, 2, ik0, raw0), k0)
+    let win = drv_t_options(.X64Windows, .O2)
+    assert !drv_t_digest_eq(cache_key(d0, win, 2, ik0, raw0), k0)
 
     let d1 = d0
     d1[0] = d1[0] ^ 1
@@ -631,7 +644,7 @@ priv fn drv_t_a64_is_ctrl(w: u32) -> bool {
 
 priv fn drv_t_has_entry_frame(target: Target, bs: [u8]) -> bool {
     match target {
-        .X64Linux => {
+        .X64Linux | .X64Windows => {
             // `push %rbp; mov %rsp, %rbp` at function entry.
             bs.len() >= 4 && bs[0] == 0x55 && bs[1] == 0x48 && bs[2] == 0x89 && bs[3] == 0xE5
         }
@@ -814,7 +827,7 @@ test "prepare_module sets empty and bare triples, retargets OS mismatches, and r
     let bad: Vec<str> = [
         "riscv64-unknown-linux-gnu",
         "x64-linux",
-        "x86_64-pc-windows-msvc",
+        "x86_64-pc-windows-gnu",
         "aarch64-unknown-freebsd",
         "x86_64-unknown-linux-gnux32",
         "aarch64-unknown-linux-gnu_ilp32",
@@ -1155,7 +1168,7 @@ priv fn drv_t_va_start_module(triple: str) -> backend.ir.Module {
 }
 
 test "serialized shard entry points reject unsupported and incompatible triples" {
-    let bad_early: Vec<str> = ["x86_64-pc-windows-msvc", "riscv64-unknown-linux-gnu"]
+    let bad_early: Vec<str> = ["x86_64-pc-windows-gnu", "riscv64-unknown-linux-gnu"]
     for i in 0..bad_early.len() {
         let pm = drv_t_embed_module(.X64Linux)
         pm.triple = bad_early[i].clone()
@@ -1402,6 +1415,7 @@ test "serialized Darwin ARM64 va_copy and va_arg helpers reject cross-ABI retarg
 priv fn drv_t_obj_matches(bytes: [u8], tgt: Target) -> bool {
     match tgt {
         .X64Linux => drv_t_is_elf64(bytes, 62),
+        .X64Windows => bytes.len() >= 20 && bytes[0] == 0x64 && bytes[1] == 0x86,
         .Arm64Linux => drv_t_is_elf64(bytes, 183),
         .Arm64Darwin => drv_t_is_macho64(bytes),
     }
@@ -1553,10 +1567,9 @@ test "serialized ABI-sensitive variadic calls and triple-bound IR reject cross-A
     assert m_bx.triple == "x86_64-unknown-linux-gnu"
 }
 
-test "empty-triple module round-trips through both serialized ARM64 partitioners" {
-    let targets: [Target; 2] = [.Arm64Linux, .Arm64Darwin]
-    for ti in 0..2 {
-        let tgt = targets[ti]
+test "empty-triple module round-trips through the serialized partitioners on all targets" {
+    let targets: Vec<Target> = [.X64Linux, .X64Windows, .Arm64Linux, .Arm64Darwin]
+    for tgt in targets {
         let options = drv_t_options(tgt, .O2)
         let m = drv_t_embed_module(tgt)
         m.triple = ""
@@ -1582,12 +1595,7 @@ test "empty-triple module round-trips through both serialized ARM64 partitioners
         }
         let (bytes, _) = finish_post_ipo(mut m, ipo, fblobs.view_of(), options)?
         assert m.triple == tgt.triple()
-        let valid_obj = match tgt {
-            .Arm64Linux => drv_t_is_elf64(bytes.view_of(), 183),
-            .Arm64Darwin => drv_t_is_macho64(bytes.view_of()),
-            .X64Linux => false,
-        }
-        assert valid_obj
+        assert drv_t_obj_matches(bytes.view_of(), tgt)
     }
 }
 

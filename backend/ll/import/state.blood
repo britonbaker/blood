@@ -128,6 +128,7 @@ priv struct LliModuleState {
     pub synth_funcs: Map<str, backend.ir.FuncId>,
     pub synth_next_k: Map<str, u64>,
     pub local_half_c_funcs: Vec<backend.ir.FuncId>,
+    pub coff_directives: Vec<u8>,
     pub freeze_escaped_mem: bool,
     pub retargeted_from: str,
     pub va_abi_bound: bool,
@@ -137,6 +138,7 @@ priv struct ImportState {
     pub lex: LliCursor,
     pub opts: ImportOptions,
     pub allow_x86_64_sysvcc: bool,
+    pub allow_win64cc: bool = false,
     // Set by `lli_parse_operand_slow` when a scalar constant expression folds
     // target-independently to a non-undef/non-poison immediate (LLVM 21+ grammar).
     pub last_const_imm: bool = false,
@@ -248,6 +250,7 @@ priv fn lli_ctx_new(move src: str, move toks: Vec<LliTok>, move long_ends: Vec<L
             synth_funcs: Map.new(),
             synth_next_k: Map.new(),
             local_half_c_funcs: [],
+            coff_directives: [],
             freeze_escaped_mem: false,
             retargeted_from: "",
             va_abi_bound: false,

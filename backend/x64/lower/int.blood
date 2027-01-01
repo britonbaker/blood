@@ -301,7 +301,7 @@ priv fn x64_lo_lower_inst_base_ptr(
             let sym = mctx.global_syms[gi]
             mctx.mark_addr_sig(sym)?
             let off = inst.b.to_i32()
-            if lc.spec.tls_model_for(m.globals[gi]) == .GeneralDynamic {
+            if lc.spec.os != .Windows && lc.spec.tls_model_for(m.globals[gi]) == .GeneralDynamic {
                 let get_addr = mctx.intern_libcall("__tls_get_addr")
                 lc.has_calls = true
                 let ops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_fixed(dst, gpr_preg(RAX))]
@@ -311,7 +311,12 @@ priv fn x64_lo_lower_inst_base_ptr(
                 if x64_lo_is_tls_off(lc, rv) {
                     x64_lo_emit0(mut lc, .TlsOff { sym, off }, ops[0..1])
                 } else {
-                    x64_lo_emit0(mut lc, .TlsAddr { sym, off }, ops[0..1])
+                    let win_index = if lc.spec.os == .Windows {
+                        mctx.intern_extern_data("_tls_index")
+                    } else {
+                        backend.obj.SymId.none()
+                    }
+                    x64_lo_emit0(mut lc, .TlsAddr { sym, off, win_index }, ops[0..1])
                 }
             }
         }

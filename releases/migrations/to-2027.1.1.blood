@@ -4,6 +4,9 @@
 // `.Note` entries because fields are not top-level items.
 //
 // Other wire/behavioral changes without a single-symbol rewrite (for UPGRADE.md):
+// - `bb` now emits AMD64 COFF for `x86_64-pc-windows-msvc`. Update exhaustive
+//   matches on backend `Target`, `TargetAbi`, `TripleOs`, `OsAbi`, `Format`
+//   and `RelocKind` to handle Windows and the COFF relocation variants.
 // - `f(cb) ?? d` and `try f(cb)` now catch failures raised by a direct closure
 //   argument when `f` is `@inline`, matching non-`@inline` calls (eager
 //   arguments and receivers still propagate outward; bare `f(cb)` and `f(cb)?`

@@ -1,0 +1,154 @@
+namespace backend.obj
+
+priv fn coff_test_sym(name: str, sec: SecId, size: u64) -> Symbol {
+    Symbol {
+        name: name.clone(), bind: .Global, vis: .Default, kind: .Func,
+        section: sec, value: 0, size, addr_sig: false,
+    }
+}
+
+test "coff64 writes AMD64 headers, BSS, long names and biased REL32 fields" {
+    let img = Image.new(.X86_64, .Coff64)
+    let text = img.add_section(".text.foo", .Text, 16)
+    let bss = img.add_section(".bss.bar", .Bss, 8)
+    img.sections[bss.idx()].nobits_size = 123
+    img.append_bytes(text, b"\xe8\0\0\0\0\xc3")
+    let ext = img.add_symbol(coff_test_sym("external_callback", SecId.none(), 0))
+    let _ = img.add_symbol(coff_test_sym("foo", text, 6))
+    img.add_reloc(text, 1, ext, .X64Plt32, -4)
+    let bs = write_object(img)?
+    assert std.bytes.load_u16_le(bs, 0) == 0x8664
+    assert std.bytes.load_u16_le(bs, 2) == 2
+    assert std.bytes.load_u32_le(bs, 4) == 0
+    assert std.bytes.load_u32_le(bs, 12) == 6
+    assert std.bytes.load_u16_le(bs, 16) == 0
+    assert std.bytes.load_u32_le(bs, 20 + 36) == 0x6050_0020
+    assert std.bytes.load_u32_le(bs, 60 + 16) == 123
+    assert std.bytes.load_u32_le(bs, 60 + 20) == 0
+    assert std.bytes.load_u32_le(bs, 60 + 36) == 0xC040_0080
+    let data = std.bytes.load_u32_le(bs, 20 + 20).to_u64()
+    let rel = std.bytes.load_u32_le(bs, 20 + 24).to_u64()
+    assert bs[data] == 0xE8 && std.bytes.load_u32_le(bs, data + 1) == 0
+    assert std.bytes.load_u32_le(bs, rel) == 1
+    assert std.bytes.load_u32_le(bs, rel + 4) == 4
+    assert std.bytes.load_u16_le(bs, rel + 8) == 4
+    let tab = std.bytes.load_u32_le(bs, 8).to_u64()
+    let strings = tab + 6 * 18
+    assert std.bytes.load_u32_le(bs, tab + 4 * 18 + 4) == 4
+    assert std.bytes.load_u32_le(bs, strings).to_u64() == bs.len() - strings
+    assert bs[strings + 4] == 'e' && bs[bs.len() - 1] == 0
+}
+
+test "coff64 stores signed addends without modifying the input image" {
+    let img = Image.new(.X86_64, .Coff64)
+    let sec = img.add_section(".very.long.section", .Custom, 4)
+    img.sections[sec.idx()].data = Vec.filled<u8>(24, 0)
+    let sym = img.add_symbol(coff_test_sym("defined", sec, 0))
+    img.add_reloc(sec, 0, sym, .X64Abs64, -7)
+    img.add_reloc(sec, 8, sym, .X64Pc32, -9)
+    img.add_reloc(sec, 12, sym, .X64SecRel32, 12)
+    img.add_reloc(sec, 16, sym, .X64Addr32Nb, 24)
+    img.add_reloc(sec, 20, sym, .X64Abs32, 123)
+    let bs = write_object(img)?
+    assert bs[20] == '/' && bs[21] == '4'
+    let raw = std.bytes.load_u32_le(bs, 40).to_u64()
+    let rel = std.bytes.load_u32_le(bs, 44).to_u64()
+    assert std.bytes.load_u64_le(bs, raw).to_i64() == -7
+    assert std.bytes.load_u32_le(bs, raw + 8).to_i32() == -5
+    assert std.bytes.load_u32_le(bs, raw + 12) == 12
+    assert std.bytes.load_u32_le(bs, raw + 16) == 24
+    assert std.bytes.load_u32_le(bs, raw + 20) == 123
+    let kinds: [u16; 5] = [1, 4, 11, 3, 2]
+    for i in 0..5 { assert std.bytes.load_u16_le(bs, rel + i * 10 + 8) == kinds[i] }
+    assert img.sections[sec.idx()].data[0] == 0
+    assert img.sections[sec.idx()].data[8] == 0
+}
+
+test "coff64 rejects wrong architectures, unsupported relocations, overflow and malformed references" {
+    let arm = Image.new(.AArch64, .Coff64)
+    assert (try write_object(arm)) is .Err(.Unsupported)
+    let img = Image.new(.X86_64, .Coff64)
+    let sec = img.add_section(".text", .Text, 16)
+    img.append_bytes(sec, b"\0\0\0\0")
+    let sym = img.add_symbol(coff_test_sym("import", SecId.none(), 0))
+    img.add_reloc(sec, 0, sym, .X64GotTpoff, 0)
+    assert (try write_object(img)) is .Err(.Unsupported)
+    img.sections[0].relocs[0].kind = .X64Pc32
+    img.sections[0].relocs[0].addend = 0x7FFF_FFFF
+    assert (try write_object(img)) is .Err(.Unsupported)
+    img.sections[0].relocs[0].offset = 1
+    assert (try write_object(img)) is .Err(.Internal)
+    img.sections[0].relocs.clear()
+    img.sections[0].align = 16384
+    assert (try write_object(img)) is .Err(.Unsupported)
+}
+
+test "coff64 emits associative pdata and xdata for COMDATs and skips frameless leaves" {
+    let img = Image.new(.X86_64, .Coff64)
+    let text = img.add_section(".text.f", .Text, 16)
+    img.sections[text.idx()].comdat = .Some("f")
+    img.sections[text.idx()].data = Vec.filled<u8>(32, 0x90)
+    let sym = img.add_symbol(coff_test_sym("f", text, 32))
+    let leaf: Vec<FdeSpec> = [FdeSpec { fn_sym: sym, fn_len: 32, ops: [] }]
+    emit_win64_unwind(mut img, leaf.view_of())?
+    assert img.sections.len() == 1
+    let fdes: Vec<FdeSpec> = [FdeSpec { fn_sym: sym, fn_len: 32, ops: [
+        .AdvanceLoc(1), .DefCfaOffset(16), .Offset(3, 2),
+        .AdvanceLoc(4), .DefCfaOffset(64),
+        .AdvanceLoc(6), .Offset(23, 4),
+    ] }]
+    emit_win64_unwind(mut img, fdes.view_of())?
+    assert img.sections.len() == 3
+    assert img.sections[1].name == ".pdata" && img.sections[1].relocs.len() == 3
+    assert img.sections[1].relocs[1].addend == 32
+    assert img.sections[2].name == ".xdata"
+    let expect: [u8; 12] = [1, 11, 4, 0, 11, 0x68, 2, 0, 5, 0x52, 1, 0x30]
+    for i in 0..12 { assert img.sections[2].data[i] == expect[i] }
+    let bs = write_object(img)?
+    let tab = std.bytes.load_u32_le(bs, 8).to_u64()
+    assert bs[tab + 18 + 14] == 2
+    assert bs[tab + 4 * 18 + 14] == 5
+    assert bs[tab + 6 * 18 + 14] == 5
+    assert std.bytes.load_u16_le(bs, tab + 4 * 18 + 12) == 1
+}
+
+test "coff64 encodes both UWOP_ALLOC_LARGE widths and rejects invalid prologues" {
+    let fde = FdeSpec { fn_sym: SymId.none(), fn_len: 512, ops: [
+        .AdvanceLoc(7), .DefCfaOffset(4104),
+    ] }
+    let small = win64_info(fde)?
+    assert small.len() == 8 && small[2] == 2 && small[5] == 1
+    assert std.bytes.load_u16_le(small, 6) == 512
+    fde.ops[1] = .DefCfaOffset(0x80008)
+    let large = win64_info(fde)?
+    assert large.len() == 12 && large[2] == 3 && large[5] == 0x11
+    assert std.bytes.load_u32_le(large, 6) == 0x80000
+    fde.ops[0] = .AdvanceLoc(256)
+    assert (try win64_info(fde)) is .Err(.Unsupported)
+}
+
+test "coff64 extends the relocation count at 65535 without losing the first relocation" {
+    let img = Image.new(.X86_64, .Coff64)
+    let sec = img.add_section(".rdata", .ReadOnly, 8)
+    let n: u64 = 0xFFFF
+    img.sections[sec.idx()].data = Vec.filled<u8>(n * 8, 0)
+    let sym = img.add_symbol(coff_test_sym("target", SecId.none(), 0))
+    for i in 0..n { img.add_reloc(sec, 8 * i, sym, .X64Abs64, 0) }
+    let bs = write_object(img)?
+    let rel = std.bytes.load_u32_le(bs, 20 + 24).to_u64()
+    assert std.bytes.load_u16_le(bs, 20 + 32) == 0xFFFF
+    assert (std.bytes.load_u32_le(bs, 20 + 36) & COFF_NRELOC_OVFL) != 0
+    assert std.bytes.load_u32_le(bs, rel) == 0x10000
+    assert std.bytes.load_u16_le(bs, rel + 8) == 0
+    assert std.bytes.load_u32_le(bs, rel + 10) == 0
+    assert std.bytes.load_u16_le(bs, rel + 18) == 1
+    assert std.bytes.load_u32_le(bs, rel + n * 10).to_u64() == (n - 1) * 8
+}
+
+test "coff64 CRT initializers match MSVC read-only section attributes" {
+    let img = Image.new(.X86_64, .Coff64)
+    let init = img.add_section(".init_array", .InitArray, 8)
+    img.sections[init.idx()].data = Vec.filled<u8>(8, 0)
+    let bs = write_object(img)?
+    assert std.bytes.load_u32_le(bs, 20 + 36) == 0x4040_0040
+}

@@ -832,7 +832,12 @@ priv fn x64_lo_lower_compact(
         fail .Internal { item: f.name.clone(), what: "x64 lower: compacted entry block is not block 0" }
     }
 
-    let fn_abi = classify_sig(m.sigs[f.sig.idx()])?
+    let win64 = spec.os == .Windows
+    let fn_abi = if win64 {
+        win64_abi(m.sigs[f.sig.idx()], m.sigs[f.sig.idx()].params.view_of())?
+    } else {
+        classify_sig(m.sigs[f.sig.idx()])?
+    }
     if f.blocks[0].params.len() != fn_abi.args.len() {
         fail .Internal { item: f.name.clone(), what: "x64 lower: entry block param count mismatches signature" }
     }
@@ -916,11 +921,11 @@ priv fn x64_lo_lower_compact(
     }
     sc.fused_vals = move fused_vals
     sc.fused_cnt = move fused_cnt
-    if has_call && !has_dyn_alloca && !has_returns_twice {
+    if has_call && !has_dyn_alloca && !has_returns_twice && !win64 {
         x64_lo_plan_tail_calls(m, f, fn_abi, mut fold.skip_inst, mut tail_call)
     }
     let is_tls_off: Vec<bool> = std.mem.replace(mut sc.is_tls_off, [])
-    if has_tls {
+    if has_tls && !win64 {
         x64_lo_plan_tls_off(m, f, sc.flow, spec, mut is_tls_off)
     } else {
         is_tls_off.clear()
@@ -938,7 +943,7 @@ priv fn x64_lo_lower_compact(
     ra.real_pgo = backend.ir.pgo_is_real_live(fn_attrs)
     ra.opt_size = spec.size_goal != .Speed ||
         (fn_attrs & (backend.ir.FATTR_OPT_SIZE | backend.ir.FATTR_MIN_SIZE | backend.ir.FATTR_PGO_ZERO)) != 0
-    let call_clobber = ra.intern_clobber(sysv_call_clobbers())
+    let call_clobber = ra.intern_clobber(if win64 { win64_clobbers() } else { sysv_call_clobbers() })
     let rd_set = backend.codegen.PRegSet.empty()
     rd_set.add(gpr_preg(RAX))
     rd_set.add(gpr_preg(RDX))
@@ -1159,9 +1164,10 @@ priv fn x64_lo_lower_compact(
         real_pgo: backend.ir.pgo_is_real(fn_attrs),
         opt_size: (fn_attrs & (backend.ir.FATTR_OPT_SIZE | backend.ir.FATTR_MIN_SIZE | backend.ir.FATTR_PGO_ZERO)) != 0,
         min_size,
+        win64,
         va_named_gp: fn_abi.num_gp_args,
         va_named_fp: fn_abi.num_xmm_args,
-        va_named_stack: fn_abi.stack_arg_bytes,
+        va_named_stack: if win64 { (fn_abi.args.len() * 8).to_u32() } else { fn_abi.stack_arg_bytes },
         has_debug_vars: spec.emit_debug_line && !f.debug_vars.is_empty(),
     }
 }

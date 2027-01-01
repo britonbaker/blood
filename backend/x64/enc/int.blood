@@ -81,11 +81,15 @@ pub fn Asm.lock_or_rsp0(mut a: Asm) {
 
 /// Emit `mov dst, qword ptr fs:[0]` (load TLS thread pointer on Linux x86-64).
 pub fn Asm.mov_fs0(mut a: Asm, dst: u8) {
+    enc_segment_load(mut a, dst, 0x64, 0)
+}
+
+priv fn enc_segment_load(mut a: Asm, dst: u8, segment: u8, disp: u32) {
     if !enc_check_reg(mut a, dst) { return }
-    enc_u8(mut a, 0x64)
+    enc_u8(mut a, segment)
     enc_rex(mut a, REX_W | (if (dst & 8) != 0 { REX_R } else { 0 }))
     enc_u8_3(mut a, 0x8B, enc_modrm(0, dst, 4), 0x25)
-    enc_u32(mut a, 0)
+    enc_u32(mut a, disp)
 }
 
 // ---------------------------------------------------------------------------
@@ -578,12 +582,24 @@ pub fn Asm.tls_gd(mut a: Asm, sym: backend.obj.SymId, get_addr: backend.obj.SymI
 
 /// Emit `lea dst, [base + sym@TPOFF + addend]` with a forced 32-bit displacement (Local-Exec TLS).
 pub fn Asm.tls_le_lea(mut a: Asm, dst: u8, base: u8, sym: backend.obj.SymId, addend: i64) {
+    enc_tls_lea(mut a, dst, base, sym, addend, .X64Tpoff32)
+}
+
+// Windows static TLS: TEB.ThreadLocalStoragePointer[_tls_index] + SECREL(sym).
+priv fn win64_tls_addr(mut a: Asm, dst: u8, index: backend.obj.SymId, sym: backend.obj.SymId, off: i32) {
+    enc_segment_load(mut a, dst, 0x65, 0x58)
+    a.mov_rm(.D32, R11, Mem.rip_sym(index, 0))
+    a.mov_rm(.Q64, dst, Mem.index(dst, R11, 8, 0))
+    enc_tls_lea(mut a, dst, dst, sym, off.to_i64(), .X64SecRel32)
+}
+
+priv fn enc_tls_lea(mut a: Asm, dst: u8, base: u8, sym: backend.obj.SymId, addend: i64, kind: backend.obj.RelocKind) {
     if !enc_check_reg(mut a, dst | base) { return }
     enc_rex(mut a, REX_W | (if (dst & 8) != 0 { REX_R } else { 0 }) | (if (base & 8) != 0 { REX_B } else { 0 }))
     let b_lo = base & 7
     enc_u8_2(mut a, 0x8D, enc_modrm(2, dst, b_lo))
     if b_lo == 4 { enc_u8(mut a, 0x24) }
     let off = a.bytes.len().to_u32()
-    a.relocs.push(AsmReloc { offset: off, sym, kind: .X64Tpoff32, addend })
+    a.relocs.push(AsmReloc { offset: off, sym, kind, addend })
     enc_u32(mut a, 0)
 }

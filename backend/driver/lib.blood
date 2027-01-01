@@ -17,11 +17,14 @@ pub enum Target {
     X64Linux,
     Arm64Linux,
     Arm64Darwin,
+    X64Windows,
 }
 
 pub fn Target.parse(name: str) -> Option<Target> {
     if name == "x86_64-linux" || name == "x86_64-pc-linux-gnu" || name == "x86_64-unknown-linux-gnu" || name == "x64-linux" {
         .Some(.X64Linux)
+    } else if name == "x86_64-windows" || name == "x64-windows" || backend.ir.TargetAbi.from_triple(name) == .Some(.X64Windows) {
+        .Some(.X64Windows)
     } else if name == "aarch64-linux" || name == "aarch64-linux-gnu" || name == "aarch64-unknown-linux-gnu" || name == "arm64-linux" {
         .Some(.Arm64Linux)
     } else if name == "aarch64-macos" || name == "arm64-macos" || name == "arm64-apple-macos" || name == "arm64-apple-darwin" || name == "aarch64-apple-darwin" || name == "aarch64-darwin" || name == "arm64-darwin" || ((name.starts_with("arm64-apple-macosx") || name.starts_with("aarch64-apple-macosx")) && (backend.ir.parse_triple(name) is .Some(_))) {
@@ -36,6 +39,7 @@ pub fn Target.abi(t: Target) -> backend.ir.TargetAbi {
         .X64Linux => .X64Linux,
         .Arm64Linux => .Arm64Linux,
         .Arm64Darwin => .Arm64Darwin,
+        .X64Windows => .X64Windows,
     }
 }
 
@@ -46,16 +50,20 @@ pub fn Target.triple(t: Target) -> str {
 pub fn Target.default_spec(t: Target, level: backend.opt.Level) -> backend.codegen.TargetSpec {
     let spec = backend.codegen.TargetSpec.x64_linux_default()
     spec.isa = match t {
-        .X64Linux => .X64V3,
+        .X64Linux | .X64Windows => .X64V3,
         .Arm64Linux | .Arm64Darwin => .Arm64V8,
     }
-    spec.os = if t == .Arm64Darwin { .Darwin } else { .LinuxGnu }
+    spec.os = match t {
+        .Arm64Darwin => .Darwin,
+        .X64Windows => .Windows,
+        .X64Linux | .Arm64Linux => .LinuxGnu,
+    }
     spec.size_goal = match level {
         .Os => .Size,
         .Oz => .MinSize,
         .O0 | .O1 | .O2 | .O3 => .Speed,
     }
-    spec.loop_align = if t == .X64Linux && level != .Os && level != .Oz && level != .O0 { 16 } else { 0 }
+    spec.loop_align = if spec.isa == .X64V3 && level != .Os && level != .Oz && level != .O0 { 16 } else { 0 }
     spec.ra = match level {
         .O0 => .Fast,
         .O1 | .O2 | .O3 | .Os | .Oz => .Ion,
@@ -239,11 +247,13 @@ priv fn spec_abi(spec: backend.codegen.TargetSpec) -> Option<backend.ir.TargetAb
     match spec.isa {
         .X64V3 => match spec.os {
             .LinuxGnu => .Some(.X64Linux),
+            .Windows => .Some(.X64Windows),
             .Darwin => .None,
         },
         .Arm64V8 => match spec.os {
             .LinuxGnu => .Some(.Arm64Linux),
             .Darwin => .Some(.Arm64Darwin),
+            .Windows => .None,
         },
     }
 }
@@ -287,7 +297,7 @@ priv fn base_options(target: Target, level: backend.opt.Level) -> Options {
 pub fn Options.for_embed(target: Target, level: backend.opt.Level) -> Options {
     let options = base_options(target, level)
     options.verify_in = true
-    options.spec.use_tpde = level == .O0
+    options.spec.use_tpde = level == .O0 && target != .X64Windows
     options
 }
 
@@ -453,6 +463,8 @@ priv fn legalize_module_scoped(mut m: backend.ir.Module, spec: backend.codegen.T
     let changed = false
     if scope == .Full {
         validate_module_spec(m, spec)?
+        // A bare x86-64 module must pick the right runtime helper ABI too.
+        if spec.os == .Windows { prepare_module(mut m, .X64Windows)? }
         let lres = try backend.codegen.legalize_i128_module(mut m)
         changed = match lres {
             .Ok(ch) => ch,

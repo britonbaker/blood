@@ -11,7 +11,7 @@ priv fn to_opt_options(c: Config) -> backend.opt.Options {
     if c.math_no_errno { o.math_no_errno = true }
     if c.whole_program { o.whole_program = true }
     if c.skip_ipo_global { o.skip_ipo_global = true }
-    if c.tpde || c.diff_opt { o.allow_custom_cc = false }
+    if c.tpde || c.diff_opt || c.target == .X64Windows { o.allow_custom_cc = false }
     if c.passes_csv.len() > 0 {
         o.pass_list = Option<Vec<str>>.Some(std.text.split(c.passes_csv, ","))
     }

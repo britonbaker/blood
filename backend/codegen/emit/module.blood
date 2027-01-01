@@ -80,7 +80,11 @@ pub fn ModuleState.new(move img: backend.obj.Image, lc_prefix: str) -> ModuleSta
 priv fn ms_new_for_target(spec: TargetSpec) -> ModuleState {
     let is_arm64 = spec.isa == .Arm64V8
     let arch: backend.obj.Arch = if is_arm64 { .AArch64 } else { .X86_64 }
-    let fmt: backend.obj.Format = if is_arm64 && spec.os == .Darwin { .MachO64 } else { .Elf64 }
+    let fmt: backend.obj.Format = match spec.os {
+        .Darwin => .MachO64,
+        .Windows => .Coff64,
+        .LinuxGnu => .Elf64,
+    }
     let prefix = if is_arm64 { ".LCPI" } else { ".LC" }
     let img = backend.obj.Image.new(arch, fmt)
     ModuleState.new(move img, prefix)
@@ -89,10 +93,14 @@ priv fn ms_new_for_target(spec: TargetSpec) -> ModuleState {
 /// Create an empty `ModuleState` configured for `spec`'s object format and constant-pool prefix.
 pub fn ModuleState.for_target(spec: TargetSpec) -> ModuleState fails { Error } {
     match spec.isa {
-        .Arm64V8 => {}
+        .Arm64V8 => {
+            if spec.os == .Windows {
+                fail .Unsupported { item: "arm64", what: "Windows requires x64" }
+            }
+        }
         .X64V3 => {
-            if spec.os != .LinuxGnu {
-                fail .Unsupported { item: "x64", what: "x64 compile_module: only LinuxGnu ELF64 is supported" }
+            if spec.os == .Darwin {
+                fail .Unsupported { item: "x64", what: "x64 compile_module: unsupported target OS" }
             }
         }
     }
@@ -382,13 +390,22 @@ pub fn ModuleState.intern_cst32(mut ms: ModuleState, bytes: [u8]) -> backend.obj
 
 /// Look up or lazily add an undefined external function symbol (e.g. `memcpy`, `fmod`).
 pub fn ModuleState.intern_libcall(mut ms: ModuleState, name: str) -> backend.obj.SymId {
+    ms_intern_external(mut ms, name, .Func)
+}
+
+pub fn ModuleState.intern_extern_data(mut ms: ModuleState, name: str) -> backend.obj.SymId {
+    ms_intern_external(mut ms, name, .Data)
+}
+
+priv fn ms_intern_external(mut ms: ModuleState, name: str, kind: backend.obj.SymKind) -> backend.obj.SymId {
     if ms.lib_syms.lookup(name) is .Some(s) { return s }
     if ms.img.sym_by_name.lookup(name) is .Some(s) {
         ms.lib_syms.insert(name.clone(), s)
         return s
     }
     if ms.recording {
-        let sym = ms_record_intern(mut ms, .Libcall(name.clone()))
+        let item: FragIntern = if kind == .Data { .ExternData(name.clone()) } else { .Libcall(name.clone()) }
+        let sym = ms_record_intern(mut ms, move item)
         ms.lib_syms.insert(name.clone(), sym)
         return sym
     }
@@ -396,7 +413,7 @@ pub fn ModuleState.intern_libcall(mut ms: ModuleState, name: str) -> backend.obj
         name: name.clone(),
         bind: .Global,
         vis: .Default,
-        kind: .Func,
+        kind,
         section: backend.obj.SecId.none(),
         value: 0,
         size: 0,
@@ -447,6 +464,7 @@ pub fn linkage_to_sym(l: backend.ir.Linkage, loc: SymLocality) -> (backend.obj.S
 }
 
 pub fn needs_got(l: backend.ir.Linkage, defined: bool, loc: SymLocality, spec: TargetSpec) -> bool {
+    if spec.os == .Windows { return false }
     if loc != .Default {
         match l {
             .AvailableExternally | .Import | .External | .LinkOnceOdr | .WeakOdr => return false,
@@ -612,7 +630,9 @@ priv fn select_text_sec(mut img: backend.obj.Image, m: backend.ir.Module, fi: u6
     let is_darwin = spec.os == .Darwin
     let is_cold = temp == .Cold
     let skind: backend.obj.SectionKind = if is_cold { .TextCold } else { .Text }
-    if !is_darwin {
+    // Whole-program LTO can internalize the old COMDAT leader. A local
+    // definition no longer needs deduplication and cannot key a COFF group.
+    if !is_darwin && (spec.os != .Windows || !m.funcs[fi].linkage.is_local()) {
         if m.funcs[fi].comdat is .Some(com) {
             let sname = if m.funcs[fi].section is .Some(cs) {
                 cs.clone()
@@ -1022,7 +1042,7 @@ priv fn ms_select_global_sec(
     let is_zero = match g.init { .Zero(_) => true, _ => false }
     let has_relocs = !g.relocs.is_empty()
     let is_nobits = is_zero && !has_relocs
-    let needs_relro = (spec.pic || is_darwin) && has_abs
+    let needs_relro = spec.os != .Windows && (spec.pic || is_darwin) && has_abs
 
     let base_name = ".data"
     let skind: backend.obj.SectionKind = .Data
@@ -1059,7 +1079,7 @@ priv fn ms_select_global_sec(
     let emit_align = align
     let sec = backend.obj.SecId.none()
     let did_comdat = false
-    if !is_darwin {
+    if !is_darwin && (spec.os != .Windows || !g.linkage.is_local()) {
         if g.comdat is .Some(com) {
             let sname = if g.section is .Some(cs) {
                 cs.clone()
@@ -1425,6 +1445,13 @@ pub fn from_obj_error(e: backend.obj.Error) -> Error {
 }
 
 priv fn emit_unwind_and_debug(m: backend.ir.Module, mut img: backend.obj.Image, fdes: [backend.obj.FdeSpec], dbg_funcs: [backend.obj.DebugFunc], emit_dwarf: bool, spec: TargetSpec) fails { Error } {
+    if spec.os == .Windows {
+        if emit_dwarf { fail .Unsupported { item: "coff64", what: "Windows debug info is not supported" } }
+        match try backend.obj.emit_win64_unwind(mut img, fdes) {
+            .Ok(_) => return,
+            .Err(e) => fail from_obj_error(e),
+        }
+    }
     if spec.eh_frame != .Off && !fdes.is_empty() {
         match try backend.obj.emit_eh_frame(mut img, fdes) {
             .Ok(_) => {}

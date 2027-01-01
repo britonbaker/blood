@@ -1069,11 +1069,15 @@ priv fn x64_em_inst_moves(
             }
         }
 
-        .TlsAddr { sym, off } => {
+        .TlsAddr { sym, off, win_index } => {
             let d = x64_em_op_reg(res, st, 0)?
-            a.mov_fs0(d)
-            a.tls_ie_add(d, sym)
-            if off != 0 { a.alu_ri(.Q64, .Add, d, off) }
+            if !win_index.is_none() {
+                win64_tls_addr(mut a, d, win_index, sym, off)
+            } else {
+                a.mov_fs0(d)
+                a.tls_ie_add(d, sym)
+                if off != 0 { a.alu_ri(.Q64, .Add, d, off) }
+            }
         }
 
         .TlsOff { sym, off } => {
@@ -1088,6 +1092,14 @@ priv fn x64_em_inst_moves(
 
         .FrameAddr { depth } => {
             let d = x64_em_op_reg(res, st, 0)?
+            if fl.win64 && depth == 0 {
+                if fl.realign {
+                    a.lea(.Q64, d, Mem.base(RBP, -win64_fixed_save_bytes(fl).to_i32()))
+                } else {
+                    a.mov_rr(.Q64, d, RSP)
+                }
+                return
+            }
             a.mov_rr(.Q64, d, RBP)
             for _ in 0..depth.to_u64() {
                 a.mov_rm(.Q64, d, Mem.base(d, 0))

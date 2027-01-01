@@ -37,7 +37,12 @@ priv fn wr_classify_os(p: str) -> Option<WrOs> {
     }
 }
 
+priv const WR_WIN64: str = "x86_64-pc-windows-msvc"
+
 priv fn wr_map_target(target: str) -> Result<str, str> {
+    if target == WR_WIN64 || target == "x64-windows" || target == "x86_64-windows" {
+        return .Ok(WR_WIN64)
+    }
     if target == "x64-linux" {
         return .Ok(fz_target_name(.X64Linux))
     }
@@ -83,8 +88,7 @@ priv fn wr_map_target(target: str) -> Result<str, str> {
     let (os, os_idx) = slot
     let env: str = if os_idx + 1 < n { parts[os_idx + 1].clone() } else { "" }
     match os {
-        // bb has no Windows backend (driver.Target supports only Linux x64/arm64 and Darwin arm64).
-        // Keep WrOs.Windows in wr_classify_os so mixed triples like x86_64-windows-linux stay rejected.
+        // Only the explicit MSVC target and its driver aliases are supported.
         .Windows => .Err("unsupported target '$target'"),
         .Darwin => {
             if !env.is_empty() {
@@ -199,8 +203,14 @@ priv const WR_ALLOWED_FLAGS: [str; 35] = [
     "-fno-profile-sample-use", "-fno-profile-arcs", "-fno-coverage-mapping",
 ]
 
+// These clang driver settings appear in Blood's MSVC seed manifest.
+// On already lowered .ll they require no additional object-code changes.
+priv fn wr_windows_ir_flag(arg: str) -> bool {
+    arg == "-fms-runtime-lib=dll" || arg == "-mno-incremental-linker-compatible"
+}
+
 priv fn wr_is_allowed_flag(arg: str) -> bool {
-    if bt_list_has(WR_ALLOWED_FLAGS, arg) { return true }
+    if bt_list_has(WR_ALLOWED_FLAGS, arg) || wr_windows_ir_flag(arg) { return true }
     if arg.starts_with("--sysroot=") ||
         wr_is_joined_isysroot(arg) ||
         arg.starts_with("-mmacosx-version-min=") ||
@@ -500,6 +510,7 @@ priv struct CcSettings {
     priv omit_fp: Option<bool>,
     priv omit_leaf_fp: Option<bool>,
     priv unwind_tables: Option<bool>,
+    priv windows_ir: bool,
     priv arch: str,
 }
 
@@ -541,6 +552,7 @@ priv fn wr_scan_new() -> CcScan {
             omit_fp: .None,
             omit_leaf_fp: .None,
             unwind_tables: .None,
+            windows_ir: false,
             arch: "",
         },
         guard: CcGuard {
@@ -652,7 +664,7 @@ priv fn wr_apply_flag(mut scan: CcScan, arg: str) {
         .StackProt { on } => { scan.stack_prot = if on { arg.clone() } else { "" } }
         .Lto { on } => { scan.lto_flag = if on { arg.clone() } else { "" } }
         .JoinedTarget => { scan.settings.cli_target = .Some(bt_slice(arg, 9, arg.len())) }
-        .AllowedZero => {},
+        .AllowedZero => { if wr_windows_ir_flag(arg) { scan.settings.windows_ir = true } }
         .Stdin => {
             if scan.inputs.cur_lang_ir { scan.inputs.x_ir_non_ll = true }
             if scan.bad_flag.len() == 0 { scan.bad_flag = arg.clone() }
@@ -779,7 +791,7 @@ priv fn wr_arch_matches_target(arch: str, mapped: str) -> bool {
     if arch == "arm64" || arch == "aarch64" {
         mapped == fz_target_name(.A64Darwin) || mapped == fz_target_name(.A64Linux)
     } else if arch == "x86_64" || arch == "x86_64h" {
-        mapped == fz_target_name(.X64Linux)
+        mapped == fz_target_name(.X64Linux) || mapped == WR_WIN64
     } else {
         false
     }
@@ -929,6 +941,9 @@ priv fn wr_build_cc_plan(scan: CcScan, env_target: str, env_opt: str, env_extra:
     }
     match resolved_target {
         .Ok(mapped_opt) => {
+            if scan.settings.windows_ir && mapped_opt != .Some(WR_WIN64) {
+                return .Reject("MSVC compile flags require --target=$WR_WIN64")
+            }
             if mapped_opt is .Some(mapped) {
                 bb_args.push("--target")
                 bb_args.push(mapped.clone())
@@ -997,7 +1012,7 @@ priv fn wr_is_so_version(base: str, start: u64) -> bool {
     !prev_dot
 }
 
-priv fn wr_is_link_input(tok: str) -> bool {
+priv fn wr_is_link_input(tok: str, win64: bool) -> bool {
     let n = tok.len()
     let base_start: u64 = 0u64
     for i in 0..n {
@@ -1010,6 +1025,7 @@ priv fn wr_is_link_input(tok: str) -> bool {
     let base = bt_slice(tok, base_start, n)
     if wr_has_ext_ci(base, ".o") || wr_has_ext_ci(base, ".obj") ||
         wr_has_ext_ci(base, ".a") || wr_has_ext_ci(base, ".lib") ||
+        (win64 && wr_has_ext_ci(base, ".res")) ||
         wr_has_ext_ci(base, ".dylib") || wr_has_ext_ci(base, ".tbd") ||
         wr_has_ext_ci(base, ".so") || wr_has_ext_ci(base, ".lo") {
         return true
@@ -1037,7 +1053,7 @@ priv fn wr_is_link_input(tok: str) -> bool {
 // words (bare tokens or double-quoted tokens with only `\"` and `\\` escapes,
 // no BOM, comments, single quotes, or control bytes) whose decoded entries are
 // positional link inputs matching the strict ASCII case-insensitive extension
-// allowlist (.o, .obj, .a, .lib, .dylib, .tbd, .so, .lo, or .so.<digits>) with
+// allowlist (.o, .obj, .a, .lib, .dylib, .tbd, .so, .lo, .so.<digits>, plus .res on Win64) with
 // a non-empty basename stem, or (only in option position, before `--`)
 // validated joined -l<lib> linker inputs; never other flags, nested `@file`,
 // or other inputs. After `--`, Clang treats `-lfoo.ll` as a positional filename.
@@ -1047,7 +1063,7 @@ priv enum WrRspPos {
     Positional,
 }
 
-priv fn wr_validate_link_rsp_text(rsp_arg: str, text: str, pos: WrRspPos) -> Result<(), str> {
+priv fn wr_validate_link_rsp_text(rsp_arg: str, text: str, pos: WrRspPos, win64: bool = false) -> Result<(), str> {
     let n = text.len()
     if n >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
         return .Err("response file '$rsp_arg' contains an unsupported UTF-8 BOM")
@@ -1109,7 +1125,7 @@ priv fn wr_validate_link_rsp_text(rsp_arg: str, text: str, pos: WrRspPos) -> Res
             if pos == .Options && wr_is_joined_lib_flag(tok) { continue }
             return .Err("response file '$rsp_arg' contains unsupported entry '$tok'")
         }
-        if !wr_is_link_input(tok) {
+        if !wr_is_link_input(tok, win64) {
             return .Err("response file '$rsp_arg' contains unsupported link input '$tok'")
         }
     }
@@ -1117,6 +1133,11 @@ priv fn wr_validate_link_rsp_text(rsp_arg: str, text: str, pos: WrRspPos) -> Res
 }
 
 priv fn wr_check_forward_rsps(args: [str]) -> Result<(), str> needs { std.sys.Fs } {
+    // Forwarded links use the actual driver arguments, not BB_CC_TARGET.
+    let win64 = match wr_scan_cc(args).settings.cli_target {
+        .Some(target) => wr_map_target(target) == .Ok(WR_WIN64),
+        .None => std.os.target() is .Windows,
+    }
     let states: u32 = 1u32
     for i in 0..args.len() {
         let a = args[i].clone()
@@ -1132,7 +1153,7 @@ priv fn wr_check_forward_rsps(args: [str]) -> Result<(), str> needs { std.sys.Fs
             } catch {
                 ToolError { msg } => return .Err("cannot inspect response file '$a': $msg")
             }
-            if wr_validate_link_rsp_text(a, text, pos) is .Err(msg) {
+            if wr_validate_link_rsp_text(a, text, pos, win64) is .Err(msg) {
                 return .Err(msg)
             }
         }

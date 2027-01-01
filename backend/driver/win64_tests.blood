@@ -1,0 +1,189 @@
+namespace backend.driver
+
+test "Win64 compiles mixed calls with unwind tables through both register allocators" {
+    let src = r#"
+target triple = "x86_64-pc-windows-msvc19.33.0"
+declare i64 @observe(i64, double, i32, float, i64, double)
+define win64cc i64 @mix(i64 %a, double %b, i32 %c, float %d, i64 %e, double %f) {
+entry:
+  %n = call i64 @observe(i64 %e, double %f, i32 %c, float %d, i64 %a, double %b)
+  %r = add i64 %a, %n
+  ret i64 %r
+}
+"#
+    let levels: Vec<backend.opt.Level> = [.O0, .O2]
+    for level in levels {
+        let win = drv_t_options(.X64Windows, level)
+        let m = load_input(drv_t_ll(src)?, win)?
+        assert m.is_abi_bound()
+        let bin = backend.ir.encode_bin(m)?
+        let object = compile(.Bin(move bin), .X64Windows, level)?
+        assert drv_t_obj_matches(object.view_of(), .X64Windows)
+        assert par_t_has_bytes(object.view_of(), b".pdata")
+        assert par_t_has_bytes(object.view_of(), b".xdata")
+        assert !par_t_has_bytes(object.view_of(), b".eh_frame")
+        assert !par_t_has_bytes(object.view_of(), b".llvm.call-graph-profile")
+        let from_mem = compile(.Module(move m), .X64Windows, level)?
+        assert drv_t_bytes_eq(object.view_of(), from_mem.view_of())
+    }
+}
+
+test "Win64 static TLS uses the TEB and COFF SECREL on both direct and serialized inputs" {
+    let src = r#"
+target triple = "x86_64-pc-windows-msvc"
+@state = thread_local global i64 0, align 8
+define i64 @read_state() {
+entry:
+  %r = load i64, ptr @state, align 8
+  ret i64 %r
+}
+"#
+    let win = drv_t_options(.X64Windows, .O2)
+    let m = load_input(drv_t_ll(src)?, win)?
+    let bin = backend.ir.encode_bin(m)?
+    let bytes = compile(.Module(move m), .X64Windows, .O2)?
+    let again = compile(.Bin(move bin), .X64Windows, .O2)?
+    assert drv_t_bytes_eq(bytes.view_of(), again.view_of())
+    assert par_t_has_bytes(bytes.view_of(), b"_tls_index")
+    assert par_t_has_bytes(bytes.view_of(), b".tls$")
+    assert !par_t_has_bytes(bytes.view_of(), b"__tls_get_addr")
+    let nsec = std.bytes.load_u16_le(bytes, 2).to_u64()
+    let seen = false
+    for i in 0..nsec {
+        let head = 20 + 40 * i
+        let off = std.bytes.load_u32_le(bytes, head + 24).to_u64()
+        let n = std.bytes.load_u16_le(bytes, head + 32).to_u64()
+        for j in 0..n {
+            if std.bytes.load_u16_le(bytes, off + 10 * j + 8) == 11 { seen = true }
+        }
+    }
+    assert seen
+}
+
+test "Win64 carries runtime fallback directives through optimization and IR serialization" {
+    let src = r#"
+target triple = "x86_64-pc-windows-msvc"
+define cc 79 void @fallback() {
+entry:
+  ret void
+}
+!1 = !{!"/alternatename:b=fallback"}
+!llvm.linker.options = !{!0, !1}
+!0 = !{!"/alternatename:a=fallback"}
+"#
+    let win = drv_t_options(.X64Windows, .O2)
+    let m = load_input(drv_t_ll(src)?, win)?
+    assert m.check_retarget_abi(.X64Linux) == .Bound
+    let text = backend.ir.print_module(m)
+    let bytes = compile(.Bbir(move text), .X64Windows, .O2)?
+    assert par_t_has_bytes(bytes.view_of(), b".drectve")
+    assert par_t_has_bytes(bytes.view_of(), b" /alternatename:a=fallback /alternatename:b=fallback")
+}
+
+test "Win64 integer leaves do not need a scratch XMM save or unwind table" {
+    let src = r#"
+define i32 @sum(i32 %a, i32 %b) {
+entry:
+  %n = add i32 %a, %b
+  ret i32 %n
+}
+"#
+    let bs = compile(drv_t_ll(src)?, .X64Windows, .O2)?
+    assert !par_t_has_bytes(bs.view_of(), b".pdata")
+    assert !par_t_has_bytes(bs.view_of(), b".xdata")
+}
+
+test "Win64 frameaddress returns the establisher frame used by _setjmp" {
+    let src = r#"
+target triple = "x86_64-pc-windows-msvc"
+declare ptr @llvm.frameaddress.p0(i32 immarg)
+define ptr @frame() {
+entry:
+  %fp = call ptr @llvm.frameaddress.p0(i32 0)
+  ret ptr %fp
+}
+"#
+    let bs = compile(drv_t_ll(src)?, .X64Windows, .O2)?
+    // Fixed frames use the post-prologue RSP, even with RBP reserved.
+    assert par_t_has_bytes(bs.view_of(), b"\x48\x89\xe0")
+    assert !par_t_has_bytes(bs.view_of(), b"\x48\x89\xe8")
+}
+
+test "Win64 preserves DLL function and data exports alongside metadata directives" {
+    let src = r#"
+target triple = "x86_64-pc-windows-msvc"
+@version = dllexport global i32 1
+define dllexport i32 @api() {
+entry:
+  ret i32 42
+}
+!llvm.linker.options = !{!0}
+!0 = !{!"/defaultlib:kernel32"}
+"#
+    let m = load_input(drv_t_ll(src)?, drv_t_options(.X64Windows, .O2))?
+    assert m.is_abi_bound()
+    let bs = compile(.Bin(backend.ir.encode_bin(m)?), .X64Windows, .O2)?
+    assert par_t_has_bytes(bs.view_of(), b" /EXPORT:api")
+    assert par_t_has_bytes(bs.view_of(), b" /EXPORT:version,DATA")
+    assert par_t_has_bytes(bs.view_of(), b" /defaultlib:kernel32")
+}
+
+test "Win64 legalizes wide integer helpers to aligned pointer arguments and XMM returns" {
+    let src = r#"
+target triple = "x86_64-pc-windows-msvc"
+declare <2 x i64> @__udivti3(ptr, ptr)
+declare double @__floattidf(ptr)
+define i128 @quotient(i128 %n, i128 %d) {
+entry:
+  %q = udiv i128 %n, %d
+  ret i128 %q
+}
+define double @as_double(i128 %n) {
+entry:
+  %f = sitofp i128 %n to double
+  ret double %f
+}
+"#
+    let bs = compile(drv_t_ll(src)?, .X64Windows, .O2)?
+    assert par_t_has_bytes(bs.view_of(), b"__udivti3")
+    assert par_t_has_bytes(bs.view_of(), b"__floattidf")
+}
+
+test "Win64 whole-program LTO retains exports and cross-shard callback addresses" {
+    let api = r#"
+target triple = "x86_64-pc-windows-msvc"
+@cb = external global i8
+@ver = dllexport global i32 1
+define dllexport ptr @address() {
+entry:
+  ret ptr @cb
+}
+"#
+    let cb = r#"
+target triple = "x86_64-pc-windows-msvc"
+$helper = comdat any
+define weak_odr i64 @helper(i64 %x) noinline comdat {
+entry:
+  %y = add i64 %x, 1
+  ret i64 %y
+}
+define i64 @cb(i64 %x) {
+entry:
+  %y = call i64 @helper(i64 %x)
+  ret i64 %y
+}
+"#
+    let mg = backend.opt.LtoMerger.new("win-callback", "x86_64-pc-windows-msvc")
+    mg.add(backend.ll.import_module(api, "api")?)?
+    mg.add(backend.ll.import_module(cb, "cb")?)?
+    let m = mg.finish()?
+    let _ = backend.opt.run_global_dce(mut m, true)
+    for name in ["address", "cb"] {
+        let .Some(id) = m.find_func(name) else { assert false; return }
+        assert m.funcs[id.idx()].body is .Some(_)
+        assert !m.funcs[id.idx()].linkage.is_local()
+    }
+    let bytes = compile(.Module(move m), .X64Windows, .O2)?
+    assert par_t_has_bytes(bytes.view_of(), b" /EXPORT:address")
+    assert par_t_has_bytes(bytes.view_of(), b" /EXPORT:ver,DATA")
+}

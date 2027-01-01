@@ -263,6 +263,10 @@ priv fn lli_pack_call_result(
     vals: [backend.ir.Val],
     fl: u8,
 ) -> LliVal fails { Error } {
+    if lli_win64_half(ctx, ret_tid) {
+        if vals.len() != 1 { fail lli_malformed(ctx.lex, "expected scalar half result") }
+        return .Scalar(lli_win64_unpack_half(mut f, blk, vals[0]))
+    }
     // Keep packed 64-bit vector ABI results raw for musttail calls so no
     // unpack or repack instructions separate the call from its immediate ret.
     if (fl & backend.ir.CALL_MUSTTAIL) != 0 && lli_ty_has_vec64(ctx.types, ret_tid) {
@@ -960,14 +964,18 @@ priv fn lli_lower_call_body(
         m.intern_sig_parts(cc, force_var_sig, sc.arg_params.view_of(), sc.ret_tys.view_of())
     }
     if cc == .C {
-        if lli_ty_has_scalar_half(ctx.types, ret_tid) {
+        if lli_ty_has_scalar_half(ctx.types, ret_tid) && !lli_win64_half(ctx, ret_tid) {
             fail lli_unsup(ctx.lex, "scalar half in indirect C calling convention call")
         }
         for i in 0..sc.arg_tids.len() {
-            if lli_ty_has_scalar_half(ctx.types, sc.arg_tids[i]) {
+            if lli_ty_has_scalar_half(ctx.types, sc.arg_tids[i]) && !lli_win64_half(ctx, sc.arg_tids[i]) {
                 fail lli_unsup(ctx.lex, "scalar half in indirect C calling convention call")
             }
         }
+    }
+    if ctx.allow_win64cc {
+        if lli_win64_half(ctx, ret_tid) { fctx.va_abi_bound = true }
+        for tid in sc.arg_tids { if lli_win64_half(ctx, tid) { fctx.va_abi_bound = true } }
     }
     let ires = lli_emit_indirect_call(mut ctx, mut f, blk, callee_ptr, sid, ret_tid, sc.flat_args, sc.ret_tys, fl, ex)?
     if (fl & backend.ir.CALL_MUSTTAIL) == 0 && !(ret_fact is .Plain) {

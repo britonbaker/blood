@@ -1135,7 +1135,7 @@ test "TargetAbi centralizes triple classification and va_list sizes" {
     assert TargetAbi.X64Linux.classify_triple("x86_64-pc-linux-gnu") == .Exact
     assert TargetAbi.X64Linux.classify_triple("x86_64") == .BareArch
     assert TargetAbi.X64Linux.classify_triple("aarch64-apple-darwin") == .Mismatch
-    assert TargetAbi.X64Linux.classify_triple("x86_64-pc-windows-msvc") == .Unsupported
+    assert TargetAbi.X64Linux.classify_triple("x86_64-pc-windows-msvc") == .Mismatch
     assert TargetAbi.Arm64Linux.classify_triple("aarch64") == .BareArch
     assert TargetAbi.Arm64Linux.classify_triple("x86_64") == .Mismatch
     assert TargetAbi.Arm64Linux.classify_triple("arm64-apple-macosx14.0.0") == .Mismatch
@@ -1234,7 +1234,7 @@ test "Module retarget_abi, can_merge_abi, and copy_abi_from invariants" {
         RetargetAbiCase { triple: "x86_64-unknown-linux-gnu", bound: .Some(.X64Linux), has_va: true, target: .Arm64Linux, want: .VaStart, want_triple: "x86_64-unknown-linux-gnu" },
         RetargetAbiCase { triple: "aarch64-linux-gnu", bound: .Some(.X64Linux), has_va: true, target: .X64Linux, want: .Bound, want_triple: "aarch64-linux-gnu" },
         RetargetAbiCase { triple: "riscv64-unknown-linux-gnu", bound: .None, has_va: false, target: .X64Linux, want: .Unsupported, want_triple: "riscv64-unknown-linux-gnu" },
-        RetargetAbiCase { triple: "x86_64-pc-windows-msvc", bound: .Some(.X64Linux), has_va: true, target: .X64Linux, want: .Unsupported, want_triple: "x86_64-pc-windows-msvc" },
+        RetargetAbiCase { triple: "x86_64-pc-windows-msvc", bound: .Some(.X64Linux), has_va: true, target: .X64Linux, want: .Bound, want_triple: "x86_64-pc-windows-msvc" },
     ]
     for i in 0..retarget_rows.len() {
         let m = ir_t_abi_mod(retarget_rows[i].triple, retarget_rows[i].bound, retarget_rows[i].has_va)
@@ -1308,7 +1308,7 @@ test "Module.arch and packed Op metadata parity" {
     m.triple = "arm64e-apple-darwin"
     assert m.arch() is .None
     m.triple = "x86_64-pc-windows-msvc"
-    assert m.arch() is .None
+    assert m.arch() == .Some(.X64)
     m.triple = "x86_64-apple-darwin"
     assert m.arch() is .None
     m.triple = "x86_64-unknown-linux-gnux32"

@@ -186,6 +186,10 @@ priv fn lli_val_to_abi_flat(ctx: ImportState, mut f: backend.ir.Func, blk: backe
         lli_val_to_flat(ctx, v, mut out)?
         return
     }
+    if lli_win64_half(ctx, tid) && v is .Scalar(sv) {
+        out.push(lli_win64_pack_half(mut f, blk, sv))
+        return
+    }
     if !lli_ty_has_vec64(ctx.types, tid) {
         lli_val_to_flat(ctx, v, mut out)?
         return

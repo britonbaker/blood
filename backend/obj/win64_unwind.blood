@@ -1,0 +1,161 @@
+namespace backend.obj
+
+// Windows x64 UNWIND_INFO version 1. CodeOffset is the first byte *after*
+// the instruction. Store in execution order, then reverse whole operations
+// (never the extra 16-bit slots of a multi-slot operation).
+@derive(Copy)
+priv struct Win64Code {
+    priv offset: u8,
+    priv op: u8,
+    priv slots: u8,
+    priv extra: u32,
+}
+
+priv fn win64_push_reg(dwarf: u8) -> u8 fails { Error } {
+    match dwarf {
+        3 => 3, // RBX
+        4 => 6, // RSI
+        5 => 7, // RDI
+        6 => 5, // RBP
+        12 | 13 | 14 | 15 => dwarf,
+        _ => fail coff_unsupported("invalid nonvolatile register in Windows prologue"),
+    }
+}
+
+priv fn win64_alloc_code(pos: u8, size: i64) -> Win64Code fails { Error } {
+    if size <= 0 || size > 0x7FFF_FFFF || size % 8 != 0 {
+        fail coff_unsupported("invalid Windows stack allocation")
+    }
+    if size <= 128 {
+        Win64Code { offset: pos, op: ((size / 8 - 1).to_u8() << 4) | 2, slots: 1, extra: 0 }
+    } else if size <= 0x7FFF8 {
+        Win64Code { offset: pos, op: 1, slots: 2, extra: (size / 8).to_u32() }
+    } else {
+        Win64Code { offset: pos, op: 0x11, slots: 3, extra: size.to_u32() }
+    }
+}
+
+priv fn win64_info(fde: FdeSpec) -> Vec<u8> fails { Error } {
+    let codes: Vec<Win64Code> = []
+    let pos: u32 = 0
+    let cfa: i64 = 8
+    let frame: u8 = 0
+    let i: u64 = 0
+    while i < fde.ops.len() {
+        let op = fde.ops[i]
+        i += 1
+        match op {
+            .AdvanceLoc(n) => {
+                if n > 255 - pos || pos + n > fde.fn_len { fail coff_unsupported("invalid Windows prologue length") }
+                pos += n
+            }
+            .DefCfaOffset(next) => {
+                if next <= cfa { fail coff_unsupported("non-increasing Windows prologue stack offset") }
+                if i < fde.ops.len() && fde.ops[i] is .Offset(reg, factor) {
+                    if next != cfa + 8 || factor != next / 8 {
+                        fail coff_unsupported("invalid Windows push location")
+                    }
+                    let r = win64_push_reg(reg)?
+                    codes.push(Win64Code { offset: pos.to_u8(), op: r << 4, slots: 1, extra: 0 })
+                    i += 1
+                } else {
+                    codes.push(win64_alloc_code(pos.to_u8(), next - cfa)?)
+                }
+                cfa = next
+            }
+            .DefCfa(6, 16) => {
+                let delta = cfa - 16
+                if delta < 0 || delta > 240 || delta % 16 != 0 {
+                    fail coff_unsupported("invalid Windows frame register offset")
+                }
+                frame = delta.to_u8() | 5
+                codes.push(Win64Code { offset: pos.to_u8(), op: 3, slots: 1, extra: 0 })
+            }
+            .Offset(reg, factor) => {
+                // DWARF registers 23..32 are XMM6..15.
+                if reg < 23 || reg > 32 || factor < 2 || factor > cfa / 8 {
+                    fail coff_unsupported("invalid Windows XMM save")
+                }
+                let disp = (cfa - 8 * factor).to_u32()
+                if disp % 16 != 0 { fail coff_unsupported("unaligned Windows XMM save") }
+                let far = disp / 16 > 0xFFFF
+                let kind: u8 = if far { 9 } else { 8 }
+                codes.push(Win64Code {
+                    offset: pos.to_u8(), op: ((reg - 17) << 4) | kind,
+                    slots: if far { 3 } else { 2 }, extra: if far { disp } else { disp / 16 },
+                })
+            }
+            _ => fail coff_unsupported("unsupported Windows prologue operation"),
+        }
+    }
+    let out: Vec<u8> = [1, pos.to_u8(), 0, frame]
+    while codes.try_pop() is .Some(code) {
+        out.push(code.offset)
+        out.push(code.op)
+        if code.slots == 2 { out.push_u16_le(code.extra.to_u16()) }
+        if code.slots == 3 { out.push_u32_le(code.extra) }
+    }
+    let slots = (out.len() - 4) / 2
+    if slots > 255 { fail coff_unsupported("too many Windows unwind codes") }
+    out[2] = slots.to_u8()
+    if slots % 2 != 0 { out.push_u16_le(0) }
+    out
+}
+
+@derive(Copy)
+priv struct Win64Tables {
+    priv pdata: SecId,
+    priv xdata: SecId,
+    priv base: SymId,
+}
+
+priv fn win64_tables(mut img: Image, key: Option<str>) -> Win64Tables {
+    let pdata = img.add_section(".pdata", .Custom, 4)
+    let xdata = img.add_section(".xdata", .Custom, 4)
+    if key is .Some(k) {
+        img.sections[pdata.idx()].comdat = .Some(k.clone())
+        img.sections[xdata.idx()].comdat = .Some(k.clone())
+    }
+    let base = img.add_symbol(Symbol {
+        name: ".Lunwind", bind: .Local, vis: .Default, kind: .Data,
+        section: xdata, value: 0, size: 0, addr_sig: false,
+    })
+    Win64Tables { pdata, xdata, base }
+}
+
+/// Emit three image-relative RVAs per function. Associate each COMDAT's
+/// unwind records with its code so a discarded copy cannot leave stale RVAs.
+pub fn emit_win64_unwind(mut img: Image, fdes: [FdeSpec]) fails { Error } {
+    if img.format != .Coff64 || img.arch != .X86_64 {
+        fail coff_unsupported("Windows unwind requires AMD64 COFF")
+    }
+    let shared: Option<Win64Tables> = .None
+    for fde in fdes {
+        if fde.ops.is_empty() { continue }
+        let fi = fde.fn_sym.idx()
+        if fi >= img.symbols.len() || img.symbols[fi].section.idx() >= img.sections.len() {
+            fail coff_unsupported("undefined Windows unwind symbol")
+        }
+        let sec = img.symbols[fi].section.idx()
+        let t = if img.sections[sec].comdat is .Some(key) {
+            let k = key.clone()
+            win64_tables(mut img, .Some(move k))
+        } else if img.symbols[fi].bind == .Weak {
+            let k = img.symbols[fi].name.clone()
+            win64_tables(mut img, .Some(move k))
+        } else if shared is .Some(existing) {
+            existing
+        } else {
+            let pair = win64_tables(mut img, .None)
+            shared = .Some(pair)
+            pair
+        }
+        let info = win64_info(fde)?
+        let off = img.append_bytes(t.xdata, info.view_of())
+        let zeros: [u8; 12] = [0u8; 12]
+        let p = img.append_bytes(t.pdata, zeros[0..12])
+        img.add_reloc(t.pdata, p, fde.fn_sym, .X64Addr32Nb, 0)
+        img.add_reloc(t.pdata, p + 4, fde.fn_sym, .X64Addr32Nb, fde.fn_len.to_i64())
+        img.add_reloc(t.pdata, p + 8, t.base, .X64Addr32Nb, off.to_i64())
+    }
+}

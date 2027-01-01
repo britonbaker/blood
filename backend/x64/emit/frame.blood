@@ -4,6 +4,7 @@ namespace backend.x64
 // `.eh_frame` CFI tracking, prologue, varargs save, and epilogue emission.
 
 priv struct FrameLayout {
+    pub win64: bool = false,
     pub use_fp: bool,
     pub realign: bool,
     pub has_dyn_alloca: bool,
@@ -79,7 +80,9 @@ priv fn x64_em_build_frame_mode(lf: LoweredFunc, res: backend.codegen.RaResult, 
         res.used_regs
     }
     let saved: Vec<u8> = []
-    let save_mask = sysv_preserved_gpr_mask(!use_fp) & dirty.lo
+    let preserved = sysv_preserved_gpr_mask(!use_fp)
+    if lf.win64 { preserved |= WIN64_EXTRA_GPRS }
+    let save_mask = preserved & dirty.lo
     if save_mask != 0 {
         let one: u64 = 1
         for i in 0..16 {
@@ -100,12 +103,17 @@ priv fn x64_em_build_frame_mode(lf: LoweredFunc, res: backend.codegen.RaResult, 
         }
     }
     let saved_xmms: Vec<u8> = []
-    let extra_fpr = cc_extra_preserved_fpr(lf.cc)
+    let extra_fpr = if lf.win64 {
+        backend.codegen.PRegSet { lo: 0x0000_FFC0_0000_0000, hi: 0 }
+    } else {
+        cc_extra_preserved_fpr(lf.cc)
+    }
     if !extra_fpr.is_empty() {
         for i in 0..16 {
             let r = i.to_u8()
             let p = xmm_preg(r)
-            if extra_fpr.has(p) && dirty.has(p) {
+            // XMM15 is also the encoder's reserved scratch outside RA.
+            if extra_fpr.has(p) && (dirty.has(p) || (lf.win64 && r == XMM15 && win64_uses_scratch_xmm(lf, res))) {
                 saved_xmms.push(r)
             }
         }
@@ -115,18 +123,20 @@ priv fn x64_em_build_frame_mode(lf: LoweredFunc, res: backend.codegen.RaResult, 
     if !backend.ir.is_valid_align(req_align.to_u64()) {
         fail .Unsupported { item: "x64.emit", what: "x64 emit: stack alignment must be a power of two <= 1048576" }
     }
-    let realign = req_align > 16
+    // On Win64, save XMM registers above a moving RSP and describe the
+    // constant part of the frame through RBP in UNWIND_INFO.
+    let realign = req_align > 16 || (lf.win64 && lf.has_dyn_alloca)
     if realign && !use_fp {
         fail .Internal { item: "x64.emit", what: "x64 emit: realigned frame requires frame pointer" }
     }
-    if lf.has_dyn_alloca && realign {
+    if lf.has_dyn_alloca && req_align > 16 {
         fail .Unsupported { item: "x64.emit", what: "x64 emit: dyn_alloca with stack alignment > 16 is not supported" }
     }
-    let stack_align: u64 = if realign { req_align.to_u64() } else { 16 }
+    let stack_align: u64 = if req_align > 16 { req_align.to_u64() } else { 16 }
 
     let out_bytes = backend.codegen.align_up_u64(lf.max_out_arg_bytes.to_u64(), 16)
-    let xmm_save_stride: u64 = 32
-    let va_bytes: u64 = if lf.has_va_start { 176 } else { 0 }
+    let xmm_save_stride: u64 = if lf.win64 { 16 } else { 32 }
+    let va_bytes: u64 = if lf.has_va_start && !lf.win64 { 176 } else { 0 }
     let xmm_bytes_top = saved_xmms.len() * xmm_save_stride
     let push_rem = (8 + 8 * num_pushes) % 16
     let push_pad: u64 = if push_rem == 0 { 0 } else { 16 - push_rem }
@@ -188,10 +198,10 @@ priv fn x64_em_build_frame_mode(lf: LoweredFunc, res: backend.codegen.RaResult, 
     }
 
     let va_rsa_off: u64 = 0
-    if lf.has_va_start {
+    if va_bytes != 0 {
         cur = backend.codegen.align_up_u64(cur, 16)
         va_rsa_off = cur
-        cur += 176
+        cur += va_bytes
     }
 
     // Preserved XMM/YMM save area (vmovups/movups are unaligned; keep 16B alignment
@@ -202,7 +212,7 @@ priv fn x64_em_build_frame_mode(lf: LoweredFunc, res: backend.codegen.RaResult, 
     if !saved_xmms.is_empty() {
         let xmm_bytes = saved_xmms.len() * xmm_save_stride
         if realign {
-            xmm_save_off = saved.len() * 8 + xmm_bytes
+            xmm_save_off = saved.len() * 8 + xmm_bytes + (if lf.win64 { push_pad } else { 0 })
         } else {
             cur = backend.codegen.align_up_u64(cur, 16)
             xmm_save_off = cur
@@ -243,12 +253,14 @@ priv fn x64_em_build_frame_mode(lf: LoweredFunc, res: backend.codegen.RaResult, 
         }
     }
 
-    let fp_to_sp = (saved.len() * 8 + sub_rsp).to_i64()
+    let top = if lf.win64 && realign { saved.len() * 8 + push_pad + xmm_bytes_top } else { saved.len() * 8 }
+    let fp_to_sp = (top + sub_rsp).to_i64()
     if !saved_xmms.is_empty() && lf.has_dyn_alloca && !fits_i32(xmm_save_off.to_i64() - fp_to_sp) {
         fail .Unsupported { item: "x64.emit", what: "x64 emit: xmm save area offset overflows i32" }
     }
 
     FrameLayout {
+        win64: lf.win64,
         use_fp,
         realign,
         has_dyn_alloca: lf.has_dyn_alloca,
@@ -430,7 +442,7 @@ priv fn x64_em_save_xmms(mut a: Asm, fl: FrameLayout, emit_cfi: bool, mut cfi: V
     for k in 0..fl.saved_xmms.len() {
         let m = x64_em_xmm_save_mem(fl, k)
         let xr = fl.saved_xmms[k]
-        a.vmovup_mr(.F32, .W256, m, xr)
+        a.vmovup_mr(.F32, if fl.win64 { .W128 } else { .W256 }, m, xr)
         if emit_cfi {
             x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
             cfi.push(.Offset(17 + xr, x64_em_xmm_cfi_factor(fl, k)))
@@ -540,6 +552,10 @@ priv fn x64_em_prologue(
     mut cfi: Vec<backend.obj.CfiOp>,
     mut cfi_pos: u64,
 ) {
+    if fl.win64 {
+        win64_prologue(mut a, fl, mut cfi, mut cfi_pos)
+        return
+    }
     if fl.use_fp {
         x64_em_trap_frame(mut a, .FramePtr, emit_cfi, mut cfi, mut cfi_pos)
         for k in 0..fl.saved_regs.len() {
@@ -735,12 +751,13 @@ priv fn x64_em_epilogue_body(
             k -= 1
             let m = x64_em_xmm_save_mem(fl, k)
             let xr = fl.saved_xmms[k]
-            a.vmovup_rm(.F32, .W256, xr, m)
+            a.vmovup_rm(.F32, if fl.win64 { .W128 } else { .W256 }, xr, m)
             if did_cfi { cfi_pos = x64_em_cfi_op(mut cfi, cfi_pos, a.pos(), .Restore(17 + xr)) }
         }
     }
-    let min_size = mode.sp == .MinSize || mode.sp == .MinSizePopRcx || mode.sp == .MinSizePopR11
-    let can_pop_rcx = mode.sp == .PopRcx || mode.sp == .MinSizePopRcx
+    // Windows discovers epilogues by decoding an ADD/LEA followed by pops and RET.
+    let min_size = !fl.win64 && (mode.sp == .MinSize || mode.sp == .MinSizePopRcx || mode.sp == .MinSizePopR11)
+    let can_pop_rcx = !fl.win64 && (mode.sp == .PopRcx || mode.sp == .MinSizePopRcx)
     if min_size && fl.use_fp && fl.saved_regs.is_empty() && (fl.realign || fl.has_dyn_alloca || fl.sub_rsp > 0) {
         // `leave` atomically performs `mov rsp, rbp; pop rbp` in 1 byte.
         a.leave()
@@ -753,7 +770,7 @@ priv fn x64_em_epilogue_body(
     }
     let cfa_off: u64 = 8 + 8 * fl.saved_regs.len() + fl.sub_rsp
     if fl.realign || fl.has_dyn_alloca {
-        if fl.saved_regs.is_empty() {
+        if fl.saved_regs.is_empty() && !fl.win64 {
             a.mov_rr(.Q64, RSP, RBP)
         } else {
             let neg = (0 - (fl.saved_regs.len() * 8).to_i64()).to_i32()
@@ -762,7 +779,7 @@ priv fn x64_em_epilogue_body(
     } else if fl.sub_rsp > 0 {
         if can_pop_rcx && fl.sub_rsp == 8 {
             a.pop_r(RCX)
-        } else if mode.sp == .MinSizePopR11 && fl.sub_rsp == 8 {
+        } else if !fl.win64 && mode.sp == .MinSizePopR11 && fl.sub_rsp == 8 {
             a.pop_r(R11)
         } else if min_size && can_pop_rcx && (fl.sub_rsp == 16 || fl.sub_rsp == 24) && (!did_cfi || fl.use_fp) {
             for _ in 0..(fl.sub_rsp / 8) {

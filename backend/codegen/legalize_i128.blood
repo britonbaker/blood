@@ -510,6 +510,16 @@ priv fn l128_emit_smul_ovf(mut nf: backend.ir.Func, blk: backend.ir.BlockId, alo
     L128Ovf { lo: res.lo, hi: res.hi, ovf: ovf }
 }
 
+// Win64 compiler-rt helpers take pointers to aligned temporary copies,
+// unlike ordinary i128 IR arguments. Division returns both lanes in XMM0.
+priv fn l128_win64_arg(mut f: backend.ir.Func, blk: backend.ir.BlockId, lo: backend.ir.Val, hi: backend.ir.Val) -> backend.ir.Val {
+    let slot = f.add_slot(16, 4)
+    let ptr = f.stack_addr(blk, slot, 0)
+    let _ = f.store(blk, ptr, lo, 0, 0, 4)
+    let _ = f.store(blk, ptr, hi, 8, 0, 3)
+    ptr
+}
+
 priv fn l128_emit_divrem(mut m: backend.ir.Module, mut nf: backend.ir.Func, blk: backend.ir.BlockId, op: backend.ir.Op, flags: u8, alo: backend.ir.Val, ahi: backend.ir.Val, blo: backend.ir.Val, bhi: backend.ir.Val) -> L128Pair fails { Error } {
     if (flags & backend.ir.FLAG_DIV_SAFE) == 0 {
         let z = nf.iconst(blk, .I64, 0)
@@ -546,6 +556,15 @@ priv fn l128_emit_divrem(mut m: backend.ir.Module, mut nf: backend.ir.Func, blk:
         "__divti3"
     } else {
         "__modti3"
+    }
+    if backend.ir.TargetAbi.from_triple(m.triple) == .Some(.X64Windows) {
+        let fid = l128_get_helper(mut m, name, [.Ptr, .Ptr], [.I64x2])?
+        let a = l128_win64_arg(mut nf, blk, alo, ahi)
+        let b = l128_win64_arg(mut nf, blk, blo, bhi)
+        let out = nf.call(blk, fid, [a, b], [.I64x2], 0)
+        let lo = backend.ir.emit1(mut nf, blk, .VExtractLane, .I64, 0, 0, out[0].id, backend.ir.NONE, backend.ir.NONE)
+        let hi = backend.ir.emit1(mut nf, blk, .VExtractLane, .I64, 0, 1, out[0].id, backend.ir.NONE, backend.ir.NONE)
+        return L128Pair { lo, hi }
     }
     let fid = l128_get_helper(mut m, name, [.I64, .I64, .I64, .I64], [.I64, .I64])?
     let args: Vec<backend.ir.Val> = [alo, ahi, blo, bhi]
@@ -1106,8 +1125,14 @@ priv fn l128_lower_from_i128(mut m: backend.ir.Module, mut nf: backend.ir.Func, 
             } else {
                 if inst.ty == .F64 { "__floatuntidf" } else { "__floatuntisf" }
             }
-            let fid = l128_get_helper(mut m, name, [.I64, .I64], [inst.ty])?
-            let args: Vec<backend.ir.Val> = [ap.lo, ap.hi]
+            let windows = backend.ir.TargetAbi.from_triple(m.triple) == .Some(.X64Windows)
+            let params: Vec<backend.ir.Ty> = if windows { [.Ptr] } else { [.I64, .I64] }
+            let fid = l128_get_helper(mut m, name, params.view_of(), [inst.ty])?
+            let args: Vec<backend.ir.Val> = if windows {
+                [l128_win64_arg(mut nf, blk, ap.lo, ap.hi)]
+            } else {
+                [ap.lo, ap.hi]
+            }
             let rtys: Vec<backend.ir.Ty> = [inst.ty]
             let out = nf.call(blk, fid, args.view_of(), rtys.view_of(), 0)
             if out.len() < 1 { fail .Internal { item: "legalize_i128", what: "i128 fp helper result" } }

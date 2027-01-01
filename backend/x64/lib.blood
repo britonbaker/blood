@@ -1,13 +1,13 @@
 namespace backend.x64
 
-// Top-level x86-64-v3 module compilation driver (IR -> ELF64 obj.Image).
+// Top-level x86-64-v3 module compilation driver (IR -> ELF64 or COFF obj.Image).
 
 priv fn x64_lib_check_spec(spec: backend.codegen.TargetSpec) fails { backend.codegen.Error } {
     if spec.isa != .X64V3 {
         fail .Unsupported { item: "x64", what: "x64 compile_module: unsupported target ISA" }
     }
-    if spec.os != .LinuxGnu {
-        fail .Unsupported { item: "x64", what: "x64 compile_module: only LinuxGnu ELF64 is supported" }
+    if spec.os == .Darwin {
+        fail .Unsupported { item: "x64", what: "x64 compile_module: unsupported target OS" }
     }
     spec.validate_tls()?
 }
@@ -27,27 +27,34 @@ priv fn x64_lib_reject_foreign_synth(m: backend.ir.Module) fails { backend.codeg
     }
 }
 
-priv fn x64_lib_emit_cpuid(emit_cfi: bool) -> EmittedFunc fails { backend.codegen.Error } {
+priv fn x64_lib_emit_cpuid(spec: backend.codegen.TargetSpec, attrs: u64) -> EmittedFunc fails { backend.codegen.Error } {
+    let emit_cfi = spec.wants_eh_frame(attrs)
+    let win64 = spec.os == .Windows
     let a = Asm.new()
     let cfi: Vec<backend.obj.CfiOp> = []
     let cfi_pos: u64 = 0
-    // SysV ABI: void __bb_x86_cpuid(u32 leaf (edi), u32 subleaf (esi), u32 *out (rdx)).
+    // void __bb_x86_cpuid(u32 leaf, u32 subleaf, u32 *out).
     a.push_r(RBX)
     if emit_cfi {
         x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
         cfi.push(.DefCfaOffset(16))
         cfi.push(.Offset(dwarf_gpr(RBX), 2))
     }
-    a.mov_rr(.D32, RAX, RDI)
-    a.mov_rr(.D32, RCX, RSI)
-    a.mov_rr(.Q64, R8, RDX)
+    if win64 {
+        a.mov_rr(.D32, RAX, RCX)
+        a.mov_rr(.D32, RCX, RDX)
+    } else {
+        a.mov_rr(.D32, RAX, RDI)
+        a.mov_rr(.D32, RCX, RSI)
+        a.mov_rr(.Q64, R8, RDX)
+    }
     a.cpuid()
     a.mov_mr(.D32, Mem.base(R8, 0), RAX)
     a.mov_mr(.D32, Mem.base(R8, 4), RBX)
     a.mov_mr(.D32, Mem.base(R8, 8), RCX)
     a.mov_mr(.D32, Mem.base(R8, 12), RDX)
     a.pop_r(RBX)
-    if emit_cfi {
+    if emit_cfi && !win64 {
         x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
         cfi.push(.DefCfaOffset(8))
         cfi.push(.Restore(dwarf_gpr(RBX)))
@@ -124,7 +131,7 @@ priv fn x64_lib_alloc_ra(
     if use_r11 {
         x64_lo_inject_r11_scratch(mut lf)?
     }
-    let extra = cc_extra_preserved(lf.cc)
+    let extra = if lf.win64 { backend.codegen.PRegSet { lo: WIN64_EXTRA_GPRS, hi: 0 } } else { cc_extra_preserved(lf.cc) }
     let ra_use_fp = x64_em_ra_use_fp(lf, spec)
     if spec.ra == .Ion && !use_r11 {
         let rt_base = new_reg_env(!ra_use_fp)
@@ -211,7 +218,7 @@ priv fn x64_lib_compile_one(
 ) -> (EmittedFunc, Vec<backend.obj.DebugVar>, backend.codegen.CompileStats) fails { backend.codegen.Error } {
     // `wants_tpde` routes `has_returns_twice` functions to standard lowering so
     // `resolve_ra_kind` selects `.Fast` RA (no spill-slot reuse, checked by `check_alloc`).
-    if (x64_lib_is_hw_clmul64(m, fi) && !body.has_returns_twice) || spec.wants_tpde(body.has_returns_twice) {
+    if (spec.os != .Windows && x64_lib_is_hw_clmul64(m, fi) && !body.has_returns_twice) || spec.wants_tpde(body.has_returns_twice) {
         return x64_lib_compile_one_tpde(m, mut ms, fi, body, spec, mut state.tpde_state)?
     }
     let (fn_spec, attrs) = x64_lib_func_spec(m, fi, body, spec)
@@ -336,7 +343,7 @@ priv fn x64_lib_compile_step(
 ) -> CompiledStep fails { backend.codegen.Error } {
     if backend.codegen.is_synth_x86_cpuid(m, fi) {
         if frag_lut_start is .Some(ls) { ms.begin_fragment(ls) }
-        let ef = x64_lib_emit_cpuid(spec.wants_eh_frame(m.funcs[fi].attrs))?
+        let ef = x64_lib_emit_cpuid(spec, m.funcs[fi].attrs)?
         return .SynthCpuid(move ef)
     }
     if !m.funcs[fi].linkage.is_emitted() { return .Skip }
@@ -465,6 +472,9 @@ pub fn compile_module_tpde(
     m: backend.ir.Module,
     spec: backend.codegen.TargetSpec,
 ) -> (backend.obj.Image, backend.codegen.CompileStats) fails { backend.codegen.Error } {
+    if spec.os == .Windows {
+        fail .Unsupported { item: "x64", what: "TPDE does not support the Windows ABI" }
+    }
     if !spec.use_tpde {
         fail .Unsupported { item: "x64", what: "x64 compile_module_tpde: spec.use_tpde must be true" }
     }
@@ -473,7 +483,7 @@ pub fn compile_module_tpde(
 
     for fi in 0..m.funcs.len() {
         let step: CompiledStep = if backend.codegen.is_synth_x86_cpuid(m, fi) {
-            let ef = x64_lib_emit_cpuid(spec.wants_eh_frame(m.funcs[fi].attrs))?
+            let ef = x64_lib_emit_cpuid(spec, m.funcs[fi].attrs)?
             .SynthCpuid(move ef)
         } else if !m.funcs[fi].linkage.is_emitted() {
             .Skip

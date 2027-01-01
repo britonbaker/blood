@@ -75,6 +75,7 @@ priv fn par_t_expected_unsupported() -> Vec<ParExpected> {
 priv fn par_t_target_name(t: Target) -> str {
     match t {
         .X64Linux => "X64Linux",
+        .X64Windows => "X64Windows",
         .Arm64Linux => "Arm64Linux",
         .Arm64Darwin => "Arm64Darwin",
     }

@@ -1,0 +1,104 @@
+namespace backend.ll
+
+// Blood's Windows runtime supplies weak fallbacks via /alternatename in
+// !llvm.linker.options. Keep the directives as retained section data so
+// the ordinary IR, sharding and cache paths all carry them to the writer.
+priv fn lli_coff_option(mut cur: LliCursor, mut bytes: Vec<u8>) fails { Error } {
+    let _ = lli_eat_kw(mut cur, "distinct")
+    lli_expect(mut cur, .Bang, "linker option tuple")?
+    lli_expect(mut cur, .LBrace, "'{'")?
+    while true {
+        let s = lli_take_ident(mut cur, .MetaStr, "linker option string")?
+        for i in 0..s.len() {
+            if s.byte(i) == 0 { fail lli_malformed(cur, "embedded NUL in linker option") }
+        }
+        bytes.push(' ')
+        bytes.push_str(s)
+        if !lli_eat(mut cur, .Comma) { break }
+    }
+    lli_expect(mut cur, .RBrace, "'}'")?
+}
+
+// A .drectve token must not let a quoted IR symbol append extra options.
+priv fn lli_coff_export(mut ctx: ImportState, name: str) fails { Error } {
+    if name.is_empty() { fail lli_unsup(ctx.lex, "empty COFF export name") }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !lli_is_ident_byte(b) && b != '?' && b != '@' {
+            fail lli_unsup(ctx.lex, "COFF export name requires quoting")
+        }
+    }
+    ctx.mod_state.coff_directives.push_str(" /EXPORT:")
+    ctx.mod_state.coff_directives.push_str(name)
+}
+
+priv fn lli_coff_options(mut ctx: ImportState, start: u64) fails { Error } {
+    // Index only in modules containing the named metadata. Numbered tuples
+    // may precede or follow the list; the list determines output order.
+    let nodes: Map<u64, u64> = Map.new()
+    for i in 0..ctx.lex.toks.len() {
+        let t = ctx.lex.toks[i]
+        if (t.meta & LLI_TOK_KIND_MASK) != LLI_TAG_META { continue }
+        ctx.lex.pos = i
+        if lli_tag(ctx.lex, 1) != LLI_TAG_EQ { continue }
+        if lli_parse_u64_span(ctx.lex.src, t.start.to_u64(), lli_tok_end(ctx.lex, t)) is .Some(id) {
+            nodes.insert(id, i + 2)
+        }
+    }
+    ctx.lex.pos = start
+    lli_expect(mut ctx.lex, .Bang, "linker option list")?
+    lli_expect(mut ctx.lex, .LBrace, "'{'")?
+    if lli_eat(mut ctx.lex, .RBrace) { return }
+    let bytes = std.mem.replace(mut ctx.mod_state.coff_directives, [])
+    while true {
+        if lli_kind(ctx.lex, 0) == .Meta {
+            let t = lli_tok(ctx.lex, 0)
+            let .Some(id) = lli_parse_u64_span(ctx.lex.src, t.start.to_u64(), lli_tok_end(ctx.lex, t)) else {
+                fail lli_malformed(ctx.lex, "expected numbered linker option")
+            }
+            let .Some(pos) = nodes.lookup(id) else {
+                fail lli_malformed(ctx.lex, "undefined linker option !$id")
+            }
+            let resume = ctx.lex.pos + 1
+            ctx.lex.pos = pos
+            lli_coff_option(mut ctx.lex, mut bytes)?
+            ctx.lex.pos = resume
+        } else {
+            lli_coff_option(mut ctx.lex, mut bytes)?
+        }
+        if !lli_eat(mut ctx.lex, .Comma) { break }
+    }
+    lli_expect(mut ctx.lex, .RBrace, "'}'")?
+    ctx.mod_state.coff_directives = move bytes
+}
+
+priv fn lli_coff_emit_directives(mut ctx: ImportState, mut m: backend.ir.Module) {
+    if ctx.mod_state.coff_directives.is_empty() { return }
+    let bytes = std.mem.replace(mut ctx.mod_state.coff_directives, [])
+    let name = ".Lbb.linker.options"
+    while m.find_global(name) is .Some(_) || m.find_func(name) is .Some(_) { name.push(".") }
+    let g = backend.ir.Global.new(name, .Private, 1, true, .Bytes(move bytes))
+    g.retained = true
+    g.compiler_used = true
+    g.section = .Some(".drectve")
+    let _ = m.add_global(move g)
+    ctx.mod_state.va_abi_bound = true
+}
+
+// Scalar half is I16 in the IR. At a Win64 boundary its payload travels
+// in the low 16 bits of the positional XMM register (or the stack slot).
+// Use F32 purely as a register-class carrier. Converting the number would
+// lose signed zeros, subnormals and NaN payloads.
+priv fn lli_win64_half(ctx: ImportState, tid: u32) -> bool {
+    ctx.allow_win64cc && lli_is_half_ty(ctx, tid)
+}
+
+priv fn lli_win64_pack_half(mut f: backend.ir.Func, blk: backend.ir.BlockId, value: backend.ir.Val) -> backend.ir.Val {
+    let bits = f.unary(blk, .ZExt, .I32, value)
+    f.unary(blk, .Bitcast, .F32, bits)
+}
+
+priv fn lli_win64_unpack_half(mut f: backend.ir.Func, blk: backend.ir.BlockId, value: backend.ir.Val) -> backend.ir.Val {
+    let bits = f.unary(blk, .Bitcast, .I32, value)
+    f.unary(blk, .Trunc, .I16, bits)
+}

@@ -257,7 +257,7 @@ priv enum MInst {
     /// Global or function address (PC32 `lea` or GOT `mov` + `add`): `[def(d)]`.
     SymAddr { sym: backend.obj.SymId, off: i32, got: bool },
     /// Initial-Exec TLS address: `[def(d)]`.
-    TlsAddr { sym: backend.obj.SymId, off: i32 },
+    TlsAddr { sym: backend.obj.SymId, off: i32, win_index: backend.obj.SymId },
     /// Initial-Exec TLS `%fs:`-relative offset (`mov sym@GOTTPOFF(%rip), d`): `[def(d)]`.
     TlsOff { sym: backend.obj.SymId, off: i32 },
     /// General-Dynamic TLS address (`data16 lea sym@TLSGD(%rip), %rdi; data16 data16 rex64 call get_addr@PLT`):
@@ -969,6 +969,7 @@ priv fn x64_memset_uses_r11(len: u32, zero: bool) -> bool {
 /// already contains `R11` (verified by `x64_lo_inject_r11_scratch`).
 priv fn x64_mi_uses_r11(mi: MInst, switches: [MSwitch]) -> bool {
     match mi {
+        .TlsAddr { sym: _, off: _, win_index } => !win_index.is_none(),
         .SwitchJt | .FpCopysign | .AtomicRmwCas | .VaStart | .DynAlloca |
         .DivRem | .DivRem2 | .MulOvfNarrow | .Bitrev64 => true,
 
@@ -1022,7 +1023,7 @@ priv fn x64_mi_uses_r11(mi: MInst, switches: [MSwitch]) -> bool {
 
         .Nop | .Copy | .ArgReg | .ArgStack | .ArgByValAddr | .StoreOutArg | .OutArgAddr |
         .Iconst | .IconstI32Neg | .FconstZero | .FconstSym | .VconstZero | .VconstOnes | .VconstSym |
-        .StackAddr | .SymAddr | .TlsAddr | .TlsOff | .FrameAddr | .JumpTableAddr |
+        .StackAddr | .SymAddr | .TlsOff | .FrameAddr | .JumpTableAddr |
         .Add3RR | .Add3RI | .LeaIdx | .LeaScale | .AluRR | .AluRI | .BitModRI | .AluRM | .AluMemMR | .AluMemMI |
         .Andn | .Bls | .Bzhi | .CmpAddCarry | .CmpImmAddCarry |
         .IMulRR | .IMulRM | .IMulRRI | .UnaryR | .MulHiWide | .Mulx2 | .MulxHi |
@@ -1623,6 +1624,7 @@ priv fn x64_vo_check_adc_chain(
 /// Exhaustive (no wildcard) so every new `MInst` variant must declare its flag and clobber rules.
 @inline(always)
 priv fn x64_vo_check_flags_clobber(
+    win64: bool,
     clobbers: [backend.codegen.PRegSet],
     mi: MInst,
     ri: backend.codegen.RaInst,
@@ -1653,8 +1655,8 @@ priv fn x64_vo_check_flags_clobber(
                 if !cs.contains_all(cold_call_clobbers()) && !cs.contains_all(internal_call_clobbers()) {
                     fail x64_vo_fail_inst(ii, "custom-CC call clobber set is incomplete")
                 }
-            } else if !cs.contains_all(sysv_call_clobbers()) {
-                fail x64_vo_fail_inst(ii, "call clobber set is missing SysV caller-saved registers")
+            } else if !cs.contains_all(if win64 { win64_clobbers() } else { sysv_call_clobbers() }) {
+                fail x64_vo_fail_inst(ii, if win64 { "call clobber set is missing Win64 caller-saved registers" } else { "call clobber set is missing SysV caller-saved registers" })
             }
         }
         .CallIndirect | .CallIndirectM | .TlsAddrGd => {
@@ -1664,8 +1666,8 @@ priv fn x64_vo_check_flags_clobber(
             if ri.clobber == 0 {
                 fail x64_vo_fail_inst(ii, "call missing clobber set")
             }
-            if !cs.contains_all(sysv_call_clobbers()) {
-                fail x64_vo_fail_inst(ii, "call clobber set is missing SysV caller-saved registers")
+            if !cs.contains_all(if win64 { win64_clobbers() } else { sysv_call_clobbers() }) {
+                fail x64_vo_fail_inst(ii, if win64 { "call clobber set is missing Win64 caller-saved registers" } else { "call clobber set is missing SysV caller-saved registers" })
             }
         }
         .TailCall | .Ret | .Trap => {
@@ -1868,7 +1870,7 @@ priv fn verify_lowered_operands(lf: LoweredFunc) fails { backend.codegen.Error }
                 x64_vo_check_adc_chain(vcls, ops[st..(st + eff_len)], mi, ii)?
             }
         }
-        x64_vo_check_flags_clobber(clobbers, mi, ri, ii)?
+        x64_vo_check_flags_clobber(lf.win64, clobbers, mi, ri, ii)?
     }
 }
 
@@ -1899,6 +1901,7 @@ priv struct LoweredFunc {
     pub opt_size: bool = false,
     pub min_size: bool = false,
     pub r11_allocatable: bool = false,
+    pub win64: bool = false,
     pub va_named_gp: u8,
     pub va_named_fp: u8,
     pub va_named_stack: u32,

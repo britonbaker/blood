@@ -1,0 +1,280 @@
+namespace backend.obj
+
+// AMD64 relocatable COFF. All file offsets and section-relative values are
+// 32-bit, even for x64. Use standard COFF, not the anonymous bigobj variant.
+priv const COFF_HEADER: u64 = 20
+priv const COFF_SECTION: u64 = 40
+priv const COFF_SYMBOL: u64 = 18
+priv const COFF_RELOC: u64 = 10
+priv const COFF_MAX_SECTIONS: u64 = 0xFEFF
+priv const COFF_NRELOC_OVFL: u32 = 0x0100_0000
+priv const COFF_COMDAT: u32 = 0x0000_1000
+
+priv fn coff_unsupported(what: str) -> Error {
+    .Unsupported { item: "coff64", what: what.clone() }
+}
+
+priv fn coff_check_size(n: u64) fails { Error } {
+    if n > OBJ_MAX_IMAGE_SIZE { fail coff_unsupported("COFF image exceeds 32-bit file offsets") }
+}
+
+priv fn coff_sec_name(sec: Section) -> str {
+    match sec.kind {
+        .Text | .TextCold => if sec.name == ".text" || sec.name.starts_with(".text.") { ".text" } else { sec.name.clone() },
+        .ReadOnly | .ReadOnlyCst4 | .ReadOnlyCst8 | .ReadOnlyCst16 | .ReadOnlyCst32 | .ReadOnlyStr => ".rdata",
+        .Data => ".data",
+        .Bss => ".bss",
+        .InitArray => ".CRT$$XCU",
+        .TlsData | .TlsBss => ".tls$$",
+        _ => sec.name.clone(),
+    }
+}
+
+priv fn coff_flags(sec: Section, grouped: bool) -> u32 fails { Error } {
+    if sec.kind == .Custom && sec.name == ".drectve" {
+        if !sec.relocs.is_empty() || grouped { fail coff_unsupported("invalid .drectve section") }
+        return 0x0010_0A00 // ALIGN_1BYTES | LNK_INFO | LNK_REMOVE
+    }
+    let align = obj_norm_align_checked(sec.align, sec.kind, "coff64")?
+    if align > 8192 { fail coff_unsupported("section alignment exceeds 8192 bytes") }
+    let al = std.u64.trailing_zeros(align).to_u32() + 1
+    let flags: u32 = 0x4000_0000 | (al << 20) // MEM_READ and ALIGN_nBYTES
+    if sec.executable {
+        flags |= 0x2000_0020 // MEM_EXECUTE | CNT_CODE
+    } else if sec.kind == .Bss {
+        flags |= 0x80 // CNT_UNINITIALIZED_DATA
+    } else {
+        flags |= 0x40 // CNT_INITIALIZED_DATA
+    }
+    // MSVC merges .CRT$XCU into .rdata. Match the CRT's read-only
+    // initializer tables even though generic InitArray data is writable.
+    if sec.writable && sec.kind != .InitArray { flags |= 0x8000_0000 }
+    if !sec.alloc { flags |= 0x0200_0000 }
+    if grouped { flags |= COFF_COMDAT }
+    if sec.relocs.len() >= 0xFFFF { flags |= COFF_NRELOC_OVFL }
+    flags
+}
+
+// COFF stores addends in the relocated fields. REL32 is relative to
+// the *end* of that field; Image's PC-relative addend is relative to its start.
+priv fn coff_patch(mut out: Vec<u8>, pos: u64, r: Reloc) -> u16 fails { Error } {
+    if r.kind == .X64Abs64 {
+        out.put_u64_le(pos, r.addend.to_u64())
+        return 1
+    }
+    let ty: u16 = match r.kind {
+        .X64Abs32 => 2,
+        .X64Addr32Nb => 3,
+        .X64Pc32 | .X64Plt32 => 4,
+        .X64SecRel32 => 11,
+        _ => fail coff_unsupported("unsupported AMD64 relocation ${r.kind}"),
+    }
+    let extra: i64 = if ty == 4 { 4 } else { 0 }
+    let max: i64 = if ty == 4 { 0x7FFF_FFFF } else { 0xFFFF_FFFF }
+    if r.addend < -0x8000_0000 - extra || r.addend > max - extra {
+        fail coff_unsupported("relocation addend does not fit in 32 bits")
+    }
+    out.put_u32_le(pos, (r.addend + extra).to_u32())
+    ty
+}
+
+priv struct CoffNames {
+    priv strings: Vec<u8>,
+    priv offsets: Map<str, u32>,
+}
+
+priv fn coff_name(mut names: CoffNames, mut out: Vec<u8>, pos: u64, name: str, section: bool) fails { Error } {
+    for i in 0..name.len() {
+        if name.byte(i) == 0 { fail coff_unsupported("embedded NUL in COFF name") }
+    }
+    if name.len() <= 8 {
+        for i in 0..name.len() { out[pos + i] = name.byte(i) }
+        return
+    }
+    let off = if names.offsets.lookup(name) is .Some(o) { o } else {
+        let start = names.strings.len()
+        coff_check_size(start + name.len() + 1)?
+        obj_push_cstr_from(mut names.strings, name, 0)
+        names.offsets.insert(name.clone(), start.to_u32())
+        start.to_u32()
+    }
+    if section {
+        let ref_name = "/$off"
+        if ref_name.len() > 8 { fail coff_unsupported("long section name offset exceeds seven digits") }
+        for i in 0..ref_name.len() { out[pos + i] = ref_name.byte(i) }
+    } else {
+        out.put_u32_le(pos + 4, off)
+    }
+}
+
+priv struct CoffSymbols {
+    priv number: Vec<u32>,
+    priv leaders: Vec<SymId>,
+    priv parents: Vec<SecId>,
+    priv count: u64,
+}
+
+// A COMDAT leader must immediately follow its section symbol and auxiliary
+// record. Followers (including unwind tables) name the leader's section.
+priv fn coff_symbols(img: Image) -> CoffSymbols fails { Error } {
+    let ns = img.sections.len()
+    let n = img.symbols.len()
+    let live = Vec.filled<bool>(n, false)
+    let leaders = Vec.filled<SymId>(ns, SymId.none())
+    let parents = Vec.filled<SecId>(ns, SecId.none())
+    for i in 0..ns {
+        let sec = img.sections[i]
+        if obj_sec_len(sec) > OBJ_MAX_IMAGE_SIZE { fail coff_unsupported("section exceeds 32 bits") }
+        for r in sec.relocs {
+            if r.sym.idx() >= n || !obj_reloc_in_bounds(r.offset, r.kind, sec.data.len()) {
+                fail .Internal { item: "coff64", what: "invalid relocation symbol or offset" }
+            }
+            live[r.sym.idx()] = true
+        }
+        if sec.comdat is .Some(key) {
+            let .Some(id) = img.sym_by_name.lookup(key) else {
+                fail coff_unsupported("missing COMDAT key $key")
+            }
+            let parent = img.symbols[id.idx()].section
+            if parent.is_none() || img.symbols[id.idx()].value != 0 {
+                fail coff_unsupported("COMDAT key must be defined at the start of its section")
+            }
+            parents[i] = parent
+            leaders[parent.idx()] = id
+        }
+    }
+    for i in 0..n {
+        let sym = img.symbols[i]
+        if sym.bind != .Weak || sym.section.is_none() { continue }
+        let si = sym.section.idx()
+        if !parents[si].is_none() { continue }
+        if sym.value != 0 || sym.size != obj_sec_len(img.sections[si]) {
+            fail coff_unsupported("weak definition requires a dedicated section")
+        }
+        parents[si] = sym.section
+        leaders[si] = SymId { id: i.to_u32() }
+    }
+    let number = Vec.filled<u32>(n, NO_INDEX)
+    let count: u64 = 0
+    for i in 0..ns {
+        count += 2
+        if leaders[i].is_none() { continue }
+        if !parents[i].is_none() && parents[i].idx() != i {
+            fail coff_unsupported("nested associative COMDAT")
+        }
+        parents[i] = SecId { id: i.to_u32() }
+        number[leaders[i].idx()] = count.to_u32()
+        count += 1
+    }
+    for i in 0..n {
+        if number[i] != NO_INDEX { continue }
+        let sym = img.symbols[i]
+        if sym.section.is_none() {
+            if !live[i] { continue }
+            if sym.bind != .Global { fail coff_unsupported("undefined weak or local symbol ${sym.name}") }
+        }
+        if sym.bind != .Local && sym.name.is_empty() { fail coff_unsupported("empty external symbol name") }
+        number[i] = count.to_u32()
+        count += 1
+    }
+    CoffSymbols { number: move number, leaders: move leaders, parents: move parents, count }
+}
+
+priv fn coff_write_section(
+    mut out: Vec<u8>, mut names: CoffNames, sec: Section, i: u64,
+    pos: u64, sym_pos: u64, plan: CoffSymbols,
+) -> u64 fails { Error } {
+    let name = coff_sec_name(sec)
+    let h = COFF_HEADER + i * COFF_SECTION
+    let len = obj_sec_len(sec)
+    let raw = if sec.kind == .Bss { 0 } else { len }
+    let nr = sec.relocs.len()
+    let overflow = nr >= 0xFFFF
+    let count = if overflow { 0xFFFFu16 } else { nr.to_u16() }
+    let parent = plan.parents[i]
+    coff_name(mut names, mut out, h, name, true)?
+    out.put_u32_le(h + 16, len.to_u32())
+    if raw > 0 {
+        out.put_u32_le(h + 20, pos.to_u32())
+        obj_copy_at(mut out, pos, sec.data.view_of())
+    }
+    out.put_u16_le(h + 32, count)
+    out.put_u32_le(h + 36, coff_flags(sec, !parent.is_none())?)
+    let at = pos + raw
+    if nr > 0 { out.put_u32_le(h + 24, at.to_u32()) }
+    if overflow {
+        // The sentinel's VirtualAddress includes the sentinel itself.
+        out.put_u32_le(at, (nr + 1).to_u32())
+        at += COFF_RELOC
+    }
+    for r in sec.relocs {
+        let code = coff_patch(mut out, pos + r.offset, r)?
+        out.put_u32_le(at, r.offset.to_u32())
+        out.put_u32_le(at + 4, plan.number[r.sym.idx()])
+        out.put_u16_le(at + 8, code)
+        at += COFF_RELOC
+    }
+
+    coff_name(mut names, mut out, sym_pos, name, false)?
+    out.put_u16_le(sym_pos + 12, (i + 1).to_u16())
+    out[sym_pos + 16] = 3 // IMAGE_SYM_CLASS_STATIC
+    out[sym_pos + 17] = 1
+    let aux = sym_pos + COFF_SYMBOL
+    out.put_u32_le(aux, len.to_u32())
+    out.put_u16_le(aux + 4, count)
+    if !parent.is_none() {
+        out.put_u16_le(aux + 12, (parent.idx() + 1).to_u16())
+        out[aux + 14] = if parent.idx() == i { 2 } else { 5 } // ANY or ASSOCIATIVE
+    }
+    at
+}
+
+priv fn write_coff64(img: Image) -> Vec<u8> fails { Error } {
+    if img.arch != .X86_64 { fail coff_unsupported("COFF requires x86-64") }
+    obj_check_pending_error(img, "coff64")?
+    obj_check_sections(img, "coff64")?
+    obj_check_defined_syms(img, "coff64")?
+    let ns = img.sections.len()
+    if ns > COFF_MAX_SECTIONS { fail coff_unsupported("too many sections for standard COFF") }
+    let plan = coff_symbols(img)?
+    let start = COFF_HEADER + ns * COFF_SECTION
+    let table = start
+    for sec in img.sections {
+        if sec.kind != .Bss { table += obj_sec_len(sec) }
+        table += sec.relocs.len() * COFF_RELOC
+        if sec.relocs.len() >= 0xFFFF { table += COFF_RELOC }
+        coff_check_size(table)?
+    }
+    let end = table + plan.count * COFF_SYMBOL
+    coff_check_size(end + 4)?
+    let out = Vec.filled<u8>(end, 0)
+    out.put_u16_le(0, 0x8664) // IMAGE_FILE_MACHINE_AMD64
+    out.put_u16_le(2, ns.to_u16())
+    out.put_u32_le(8, table.to_u32())
+    out.put_u32_le(12, plan.count.to_u32())
+
+    let names = CoffNames { strings: [0, 0, 0, 0], offsets: Map.new() }
+    let pos = start
+    let sym_pos = table
+    for i in 0..ns {
+        pos = coff_write_section(mut out, mut names, img.sections[i], i, pos, sym_pos, plan)?
+        sym_pos += (if plan.leaders[i].is_none() { 2u64 } else { 3u64 }) * COFF_SYMBOL
+    }
+    for i in 0..img.symbols.len() {
+        if plan.number[i] == NO_INDEX { continue }
+        let sym = img.symbols[i]
+        let p = table + plan.number[i].to_u64() * COFF_SYMBOL
+        coff_name(mut names, mut out, p, sym.name, false)?
+        if !sym.section.is_none() {
+            out.put_u32_le(p + 8, sym.value.to_u32())
+            out.put_u16_le(p + 12, (sym.section.idx() + 1).to_u16())
+        }
+        if sym.kind == .Func { out.put_u16_le(p + 14, 0x20) }
+        out[p + 16] = if sym.bind == .Local { 3 } else { 2 }
+    }
+    let size = names.strings.len()
+    coff_check_size(end + size)?
+    names.strings.put_u32_le(0, size.to_u32())
+    out.push_bytes(names.strings.view_of())
+    out
+}

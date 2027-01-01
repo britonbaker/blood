@@ -61,6 +61,7 @@ pub struct FragConst {
 pub enum FragIntern {
     Const(FragConst),
     Libcall(str),
+    ExternData(str),
 }
 
 pub struct FragJumpTable {
@@ -304,6 +305,8 @@ priv fn bbfg_encode_reloc_kind(k: backend.obj.RelocKind) -> u8 {
         .A64TlsDescLd64Lo12 => 31,
         .A64TlsDescAddLo12 => 32,
         .A64TlsDescCall => 33,
+        .X64Addr32Nb => 34,
+        .X64SecRel32 => 35,
     }
 }
 
@@ -343,6 +346,8 @@ priv fn bbfg_decode_reloc_kind(tag: u8, off: u64) -> backend.obj.RelocKind fails
         31 => .A64TlsDescLd64Lo12,
         32 => .A64TlsDescAddLo12,
         33 => .A64TlsDescCall,
+        34 => .X64Addr32Nb,
+        35 => .X64SecRel32,
         _ => fail bbfg_decode_fail(off, "unknown RelocKind tag $tag"),
     }
 }
@@ -418,7 +423,7 @@ priv fn bbfg_estimate_size(frags: [FuncFragment]) -> (u64, u32) {
         for k in 0..frags[i].interns.len() {
             match frags[i].interns[k] {
                 .Const(fc) => est += 6 + fc.bytes.len(),
-                .Libcall(nm) => est += 5 + nm.len(),
+                .Libcall(nm) | .ExternData(nm) => est += 5 + nm.len(),
             }
         }
         est += frags[i].addr_sig_syms.len() * 5
@@ -493,6 +498,10 @@ priv fn bbfg_encode_one(mut out: backend.ir.FrameWriter, f: FuncFragment, flags:
             }
             .Libcall(nm) => {
                 out.push_u8(1)
+                out.push_str(nm)
+            }
+            .ExternData(nm) => {
+                out.push_u8(2)
                 out.push_str(nm)
             }
         }
@@ -659,6 +668,10 @@ priv fn bbfg_decode_interns(mut r: backend.ir.FrameReader) -> Vec<FragIntern> fa
             1 => {
                 let nm = r.read_str()?
                 out.push(.Libcall(move nm))
+            }
+            2 => {
+                let nm = r.read_str()?
+                out.push(.ExternData(move nm))
             }
             _ => fail bbfg_decode_fail(off, "unknown FragIntern tag $tag"),
         }
@@ -1195,6 +1208,7 @@ priv fn bbfg_replay_interns(interns: Vec<FragIntern>, mut ms: ModuleState, mut o
                 }
             }
             .Libcall(nm) => ms.intern_libcall(nm),
+            .ExternData(nm) => ms.intern_extern_data(nm),
         }
         out.push(sid)
     }
@@ -1468,7 +1482,7 @@ pub fn assemble_fragments(
         }
         let placed_cold = bbfg_place_cold(mut placer, mut ms, m, span, move frag_cold, syms)?
 
-        if !frag.cg_edges.is_empty() && spec.os != .Darwin {
+        if !frag.cg_edges.is_empty() && spec.os == .LinuxGnu {
             bbfg_replay_cg_edges(mut ms, fi, frag.cg_edges.view_of(), syms)?
         }
 

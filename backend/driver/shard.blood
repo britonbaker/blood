@@ -332,6 +332,7 @@ priv fn sh_encode_abi(abi: backend.ir.TargetAbi) -> u8 {
         .X64Linux => 0,
         .Arm64Linux => 1,
         .Arm64Darwin => 2,
+        .X64Windows => 3,
     }
 }
 
@@ -340,6 +341,7 @@ priv fn sh_decode_abi(tag: u8, off: u64) -> backend.ir.TargetAbi fails { backend
         0 => .X64Linux,
         1 => .Arm64Linux,
         2 => .Arm64Darwin,
+        3 => .X64Windows,
         _ => fail backend.ir.DecodeError { offset: off, msg: "unknown shard target ABI tag $tag" },
     }
 }

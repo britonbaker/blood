@@ -38,6 +38,7 @@ pub enum TripleOs {
     Unset,
     Linux,
     Darwin,
+    Windows,
 }
 
 priv fn triple_span_eq(s: str, start: u64, end: u64, tok: str) -> bool {
@@ -109,7 +110,7 @@ priv fn triple_is_darwin_vendor(s: str, start: u64, end: u64) -> bool {
 /// Parse and validate a non-empty target triple into `(Arch, TripleOs)`.
 /// Enforces component count (1..=4), non-empty components, component positions,
 /// supported vendors, Linux ABI suffixes (`gnu`, `musl`), Darwin `major[.minor[.patch]]`
-/// version syntax, and ARM64-only Darwin targets. Rejects `arm64e` until its
+/// version syntax, ARM64-only Darwin targets, and x64 Windows MSVC targets. Rejects `arm64e` until its
 /// pointer-authentication ABI and Mach-O subtype are supported.
 pub fn parse_triple(triple: str) -> Option<(Arch, TripleOs)> {
     let len = triple.len()
@@ -117,6 +118,11 @@ pub fn parse_triple(triple: str) -> Option<(Arch, TripleOs)> {
     if triple == "x86_64-unknown-linux-gnu" || triple == "x86_64-pc-linux-gnu" { return .Some((.X64, .Linux)) }
     if triple == "arm64-apple-macosx14.0.0" || triple == "aarch64-apple-darwin" { return .Some((.Arm64, .Darwin)) }
     if triple == "aarch64-linux-gnu" || triple == "aarch64-unknown-linux-gnu" { return .Some((.Arm64, .Linux)) }
+    // Clang may append an MSVC toolset version to the environment.
+    let msvc = "x86_64-pc-windows-msvc"
+    if triple.starts_with(msvc) && triple_is_version(triple, msvc.len(), len) {
+        return .Some((.X64, .Windows))
+    }
     let starts: [u64; 4] = [0u64; 4]
     let ends: [u64; 4] = [0u64; 4]
     let count: u64 = 0
@@ -174,11 +180,12 @@ pub enum TargetAbi {
     X64Linux,
     Arm64Linux,
     Arm64Darwin,
+    X64Windows,
 }
 
 pub fn TargetAbi.arch(t: TargetAbi) -> Arch {
     match t {
-        .X64Linux => .X64,
+        .X64Linux | .X64Windows => .X64,
         .Arm64Linux | .Arm64Darwin => .Arm64,
     }
 }
@@ -187,12 +194,14 @@ pub fn TargetAbi.os(t: TargetAbi) -> TripleOs {
     match t {
         .X64Linux | .Arm64Linux => .Linux,
         .Arm64Darwin => .Darwin,
+        .X64Windows => .Windows,
     }
 }
 
 pub fn TargetAbi.triple(t: TargetAbi) -> str {
     match t {
         .X64Linux => "x86_64-unknown-linux-gnu",
+        .X64Windows => "x86_64-pc-windows-msvc",
         .Arm64Linux => "aarch64-linux-gnu",
         .Arm64Darwin => "arm64-apple-macosx14.0.0",
     }
@@ -206,12 +215,13 @@ pub fn TargetAbi.from_triple(triple: str) -> Option<TargetAbi> {
     match arch {
         .X64 => match os {
             .Linux | .Unset => .Some(.X64Linux),
+            .Windows => .Some(.X64Windows),
             .Darwin => .None,
         },
         .Arm64 => match os {
             .Linux => .Some(.Arm64Linux),
             .Darwin => .Some(.Arm64Darwin),
-            .Unset => .None,
+            .Unset | .Windows => .None,
         },
     }
 }
@@ -232,10 +242,11 @@ pub fn va_list_bytes(arch: Arch, os: TripleOs) -> Option<u64> {
         .Arm64 => match os {
             .Darwin => .Some(8),
             .Linux => .Some(32),
-            .Unset => .None,
+            .Unset | .Windows => .None,
         },
         .X64 => match os {
             .Linux | .Unset => .Some(24),
+            .Windows => .Some(8),
             .Darwin => .None,
         },
     }

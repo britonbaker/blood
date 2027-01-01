@@ -41,6 +41,7 @@ priv fn ck_put_target(mut out: Vec<u8>, t: Target) {
         .X64Linux => 0,
         .Arm64Linux => 2,
         .Arm64Darwin => 3,
+        .X64Windows => 4,
     })
 }
 

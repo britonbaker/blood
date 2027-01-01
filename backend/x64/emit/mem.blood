@@ -799,16 +799,22 @@ priv fn x64_em_inst_atomic(
 
         .VaStart => {
             let ap = x64_em_op_reg(res, st, 0)?
-            let gp_off = (lf.va_named_gp.to_u32() * 8).to_i32()
-            let fp_off = (48 + lf.va_named_fp.to_u32() * 16).to_i32()
-            a.mov_mi(.D32, Mem.base(ap, 0), gp_off)
-            a.mov_mi(.D32, Mem.base(ap, 4), fp_off)
-            let ovf_m = x64_em_in_arg_mem(fl, lf.va_named_stack)?
-            a.lea(.Q64, R11, ovf_m)
-            a.mov_mr(.Q64, Mem.base(ap, 8), R11)
-            let (rsa_b, rsa_d) = x64_em_va_rsa_mem(fl)?
-            a.lea(.Q64, R11, Mem.base(rsa_b, rsa_d))
-            a.mov_mr(.Q64, Mem.base(ap, 16), R11)
+            if fl.win64 {
+                let home = x64_em_in_arg_mem(fl, lf.va_named_stack)?
+                a.lea(.Q64, R11, home)
+                a.mov_mr(.Q64, Mem.base(ap, 0), R11)
+            } else {
+                let gp_off = (lf.va_named_gp.to_u32() * 8).to_i32()
+                let fp_off = (48 + lf.va_named_fp.to_u32() * 16).to_i32()
+                a.mov_mi(.D32, Mem.base(ap, 0), gp_off)
+                a.mov_mi(.D32, Mem.base(ap, 4), fp_off)
+                let ovf_m = x64_em_in_arg_mem(fl, lf.va_named_stack)?
+                a.lea(.Q64, R11, ovf_m)
+                a.mov_mr(.Q64, Mem.base(ap, 8), R11)
+                let (rsa_b, rsa_d) = x64_em_va_rsa_mem(fl)?
+                a.lea(.Q64, R11, Mem.base(rsa_b, rsa_d))
+                a.mov_mr(.Q64, Mem.base(ap, 16), R11)
+            }
         }
 
         .DynAlloca { align_log2 } => {

@@ -42,10 +42,12 @@ priv fn x64_lo_emit_libcall3(
 ) {
     let sym = mctx.intern_libcall(name)
     lc.has_calls = true
+    let win64 = lc.spec.os == .Windows
+    if win64 && lc.max_out_arg_bytes < WIN64_HOME_BYTES { lc.max_out_arg_bytes = WIN64_HOME_BYTES }
     let ops: [backend.codegen.Operand; 3] = [
-        backend.codegen.Operand.use_fixed(a0, gpr_preg(RDI)),
-        backend.codegen.Operand.use_fixed(a1, gpr_preg(RSI)),
-        backend.codegen.Operand.use_fixed(a2, gpr_preg(RDX)),
+        backend.codegen.Operand.use_fixed(a0, gpr_preg(if win64 { RCX } else { RDI })),
+        backend.codegen.Operand.use_fixed(a1, gpr_preg(if win64 { RDX } else { RSI })),
+        backend.codegen.Operand.use_fixed(a2, gpr_preg(if win64 { R8 } else { RDX })),
     ]
     x64_lo_emit(
         mut lc,
@@ -203,7 +205,12 @@ priv fn x64_lo_lower_call(
     let sig_idx = sig_id.idx()
     let sig_params = m.sigs[sig_idx].params.view_of()
     let n_sig_params = sig_params.len()
-    let abi = classify_call(m.sigs[sig_idx], lc.arg_tys_scratch.view_of())?
+    let win64 = lc.spec.os == .Windows
+    let abi = if win64 {
+        win64_call(m.sigs[sig_idx], lc.arg_tys_scratch.view_of())?
+    } else {
+        classify_call(m.sigs[sig_idx], lc.arg_tys_scratch.view_of())?
+    }
     if abi.has_ymm_arg || abi.has_ymm_ret {
         lc.uses_ymm = true
     }
@@ -309,6 +316,16 @@ priv fn x64_lo_lower_call(
             let attrs: u16 = if i < n_sig_params { sig_params[i].attrs } else { 0 }
             let avr = x64_lo_reg_call_arg(m, mut mctx, mut lc, f, av, ty, attrs, is_cold_call)?
             lc.op_scratch.push(backend.codegen.Operand.use_fixed(avr, p))
+            if win64 && abi.variadic && ty.is_float() {
+                // A Win64 variadic callee can read all four home slots as
+                // integers. The duplicate must also be visible to RA.
+                let bits = lc.ra.new_vreg(.Int, 1)
+                let ops: [backend.codegen.Operand; 2] = [
+                    backend.codegen.Operand.def_reg(bits), backend.codegen.Operand.use_reg(avr),
+                ]
+                x64_lo_emit0(mut lc, .BitcastFI { is_64: ty == .F64 }, ops[0..2])
+                lc.op_scratch.push(backend.codegen.Operand.use_fixed(bits, gpr_preg(win64_arg_gpr(i))))
+            }
         }
     }
     let nres = f.inst_result_count(iid)
@@ -346,14 +363,14 @@ priv fn x64_lo_lower_call(
         let mi: MInst = if folded_addr is .Some(addr) {
             .CallIndirectM {
                 addr,
-                variadic: abi.variadic,
+                variadic: abi.variadic && !win64,
                 num_xmm: packed_xmm,
                 has_ymm_arg: abi.has_ymm_arg,
                 has_ymm_ret: abi.has_ymm_ret,
             }
         } else {
             .CallIndirect {
-                variadic: abi.variadic,
+                variadic: abi.variadic && !win64,
                 num_xmm: packed_xmm,
                 has_ymm_arg: abi.has_ymm_arg,
                 has_ymm_ret: abi.has_ymm_ret,
@@ -369,7 +386,7 @@ priv fn x64_lo_lower_call(
             mut lc,
             .Call {
                 sym,
-                variadic: abi.variadic,
+                variadic: abi.variadic && !win64,
                 num_xmm: packed_xmm,
                 has_ymm_arg: abi.has_ymm_arg,
                 has_ymm_ret: abi.has_ymm_ret,

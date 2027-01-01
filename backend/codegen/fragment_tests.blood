@@ -1606,14 +1606,14 @@ test "ModuleState.intern_cst16 and intern_cst32 deduplicate and preserve layout"
             assert fc.align == 16
             assert ft_bytes_eq(fc.bytes.view_of(), a16.view_of())
         }
-        .Libcall(_) => assert false,
+        .Libcall(_) | .ExternData(_) => assert false,
     }
     match ints1[1] {
         .Const(fc) => {
             assert fc.align == 32
             assert ft_bytes_eq(fc.bytes.view_of(), a32.view_of())
         }
-        .Libcall(_) => assert false,
+        .Libcall(_) | .ExternData(_) => assert false,
     }
 
     rms.begin_fragment(0)
@@ -1623,9 +1623,9 @@ test "ModuleState.intern_cst16 and intern_cst32 deduplicate and preserve layout"
     assert ints2.len() == 1
 }
 
-test "ModuleState.for_target configures supported targets and rejects x64 Darwin" {
+test "ModuleState.for_target configures supported targets and rejects x64 Darwin and Arm64 Windows" {
     // IsaLevel only has X64V3 and Arm64V8 (matched exhaustively in for_target),
-    // so these four cases cover every (IsaLevel, OsAbi) pair.
+    // so these six cases cover every (IsaLevel, OsAbi) pair.
     let x64_lin = TargetSpec.x64_linux_default()
     let ms_xl = ModuleState.for_target(x64_lin)?
     assert ms_xl.img.arch == .X86_64
@@ -1633,12 +1633,20 @@ test "ModuleState.for_target configures supported targets and rejects x64 Darwin
     let s_xl = ms_xl.intern_cst4(1)
     assert ms_xl.img.symbols[s_xl.idx()].name == ".LC0"
 
+    let win = TargetSpec.x64_linux_default()
+    win.os = .Windows
+    let ms_win = ModuleState.for_target(win)?
+    assert ms_win.img.arch == .X86_64
+    assert ms_win.img.format == .Coff64
+    win.isa = .Arm64V8
+    assert (try ModuleState.for_target(win)) is .Err(.Unsupported)
+
     let x64_dar = TargetSpec.x64_linux_default()
     x64_dar.os = .Darwin
     match try ModuleState.for_target(x64_dar) {
         .Err(e) => {
             assert e is .Unsupported
-            assert e.message() == "x64: x64 compile_module: only LinuxGnu ELF64 is supported"
+            assert e.message() == "x64: x64 compile_module: unsupported target OS"
         }
         _ => assert false,
     }

@@ -1,0 +1,87 @@
+namespace backend.x64
+
+// Most integer leaves never touch the encoder's reserved XMM15. Use an
+// allowlist so new instructions, coalesced stores and spill paths default
+// to preserving it. The allocator accounts for the other SIMD registers.
+priv fn win64_uses_scratch_xmm(lf: LoweredFunc, res: backend.codegen.RaResult) -> bool {
+    if res.spill_units != 0 || (res.used_regs.lo & 0x0000_FFFF_0000_0000) != 0 { return true }
+    for mi in lf.minsts {
+        match mi {
+            .Nop | .Copy | .ArgReg | .ArgStack | .Iconst | .IconstI32Neg |
+            .StackAddr | .SymAddr | .TlsAddr | .FrameAddr |
+            .Add3RR | .Add3RI | .LeaIdx | .LeaScale | .AluRR | .AluRI | .AluRM |
+            .IMulRRI | .UnaryR | .IAbs | .ShiftRI | .Ext | .ICmpSet | .ICmpImmSet |
+            .Load | .LoadB8 | .LoadSExt | .Ret => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+// Keep RSP stable throughout probing. One final SUB has one unwind code,
+// even if an exception occurs in the guard-page loop. R10, R11 and RAX are
+// volatile and never carry incoming Win64 arguments.
+priv fn win64_probe(mut a: Asm, size: u64) {
+    let page = backend.codegen.STACK_PROBE_PAGE
+    if size < page { return }
+    a.mov_ri(.D32, R10, size / page)
+    a.mov_rr(.Q64, R11, RSP)
+    let probe = a.new_label()
+    a.bind(probe)
+    a.alu_ri(.Q64, .Sub, R11, page.to_i32())
+    a.mov_rm(.B8, RAX, Mem.base(R11, 0))
+    a.dec_r(.D32, R10)
+    a.jcc_label(.Ne, probe)
+}
+
+// The establisher frame is RSP at the end of the fixed prologue. Keep
+// frameaddress(0), _setjmp and UWOP_SET_FPREG on the same definition.
+priv fn win64_fixed_save_bytes(fl: FrameLayout) -> u64 {
+    backend.codegen.align_up_u64(fl.saved_regs.len() * 8, 16) + fl.saved_xmms.len() * 16
+}
+
+// Record only the prologue. Each push is a paired CFA change and save,
+// followed by at most one fixed allocation, then the nonvolatile XMM saves.
+// RBP may address incoming arguments, but unwind stays RSP-relative.
+priv fn win64_prologue(
+    mut a: Asm, fl: FrameLayout, mut cfi: Vec<backend.obj.CfiOp>, mut cfi_pos: u64,
+) {
+    for i in 0..fl.num_pushes {
+        let set_fp = fl.use_fp && i == 0
+        let r = if set_fp { RBP } else { fl.saved_regs[if fl.use_fp { i - 1 } else { i }] }
+        a.push_r(r)
+        x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+        cfi.push(.DefCfaOffset(((i + 2) * 8).to_i64()))
+        cfi.push(.Offset(dwarf_gpr(r), (i + 2).to_i64()))
+        if set_fp && !fl.realign { a.mov_rr(.Q64, RBP, RSP) }
+    }
+    if fl.realign {
+        // Preserve the usual RBP + 16 incoming-argument base. The fixed
+        // save area fits in UWOP_SET_FPREG's four-bit, 16-byte units.
+        let gpr_bytes = fl.saved_regs.len() * 8
+        let fixed = win64_fixed_save_bytes(fl)
+        if fixed > gpr_bytes {
+            a.alu_ri(.Q64, .Sub, RSP, (fixed - gpr_bytes).to_i32())
+            x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+            cfi.push(.DefCfaOffset((16 + fixed).to_i64()))
+        }
+        a.lea(.Q64, RBP, Mem.base(RSP, fixed.to_i32()))
+        x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+        cfi.push(.DefCfa(dwarf_gpr(RBP), 16))
+        x64_em_save_xmms(mut a, fl, true, mut cfi, mut cfi_pos)
+        if fl.stack_align > 16 { x64_em_realign_rsp(mut a, fl.stack_align) }
+        if fl.sub_rsp != 0 {
+            win64_probe(mut a, fl.sub_rsp)
+            a.alu_ri(.Q64, .Sub, RSP, fl.sub_rsp.to_i32())
+        }
+        if fl.has_dyn_alloca { x64_em_stack_touch(mut a) }
+        return
+    }
+    if fl.sub_rsp > 0 {
+        win64_probe(mut a, fl.sub_rsp)
+        a.alu_ri(.Q64, .Sub, RSP, fl.sub_rsp.to_i32())
+        x64_em_cfi_adv(mut cfi, mut cfi_pos, a.pos())
+        cfi.push(.DefCfaOffset((8 + 8 * fl.num_pushes + fl.sub_rsp).to_i64()))
+    }
+    x64_em_save_xmms(mut a, fl, true, mut cfi, mut cfi_pos)
+}

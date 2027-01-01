@@ -10,6 +10,7 @@ pub enum Arch {
 pub enum Format {
     Elf64,
     MachO64,
+    Coff64,
 }
 
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -99,13 +100,16 @@ pub enum RelocKind {
     A64TlvpLo12,
     // Mach-O extra (paired subtractor when needed)
     Subtractor64,
+    // COFF image-relative and section-relative fields
+    X64Addr32Nb,
+    X64SecRel32,
 }
 
 /// Exact encoded byte width of the relocated field for `kind`.
 pub fn RelocKind.byte_width(kind: RelocKind) -> u64 {
     match kind {
         .X64Abs64 | .A64Abs64 | .Subtractor64 => 8,
-        .X64Abs32 | .X64Pc32 | .X64Plt32 | .X64GotPcRel | .X64RexGotPcRelX |
+        .X64Abs32 | .X64Addr32Nb | .X64SecRel32 | .X64Pc32 | .X64Plt32 | .X64GotPcRel | .X64RexGotPcRelX |
         .X64Tpoff32 | .X64GotTpoff | .X64TlsGd |
         .A64Abs32 | .A64Prel32 | .A64Call26 | .A64Jump26 |
         .A64AdrPage21 | .A64AddLo12 |

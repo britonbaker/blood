@@ -80,9 +80,8 @@ test "wr_map_target maps supported triples and rejects non-arm64 Darwin" {
     assert wr_map_target("aarch64-unknown-linux-gnu_ilp32") is .Err(_)
     assert wr_map_target("arm64-apple-notmacos14.0") is .Err(_)
     assert wr_map_target("aarch64-apple-notdarwin") is .Err(_)
-    // bb has no Windows backend (driver.Target.parse rejects Windows triples;
-    // windows.yml only runs Windows as a host and expects bbtool cc to exit 2).
-    assert wr_map_target("x86_64-pc-windows-msvc") is .Err(_)
+    assert wr_map_target("x86_64-pc-windows-msvc") == .Ok(WR_WIN64)
+    assert wr_map_target("x64-windows") == .Ok(WR_WIN64)
     assert wr_map_target("x86_64-pc-windows-gnu") is .Err(_)
     assert wr_map_target("x86_64-w64-mingw32") is .Err(_)
     assert wr_map_target("aarch64-pc-windows-msvc") is .Err(_)
@@ -1062,6 +1061,10 @@ test "wr_check_forward_rsps accepts pure link object lists and rejects hidden fl
         assert pt_strs_eq(good_fwd.view_of(), good_args.view_of())
         assert wr_check_forward_rsps(good_fwd.view_of()) is .Ok(_)
 
+        let res = bt_join_path(dir, "win.rsp")
+        bt_write_file(res, "unit.obj\napp.RES\n")?
+        assert wr_check_forward_rsps(["@$res", "--target=x86_64-pc-windows-msvc"]) is .Ok(_)
+        assert wr_check_forward_rsps(["--target=x86_64-linux", "@$res"]) is .Err(_)
         let bad_args: Vec<str> = ["@$bad", "-o", "app"]
         assert wr_check_forward_rsps(bad_args.view_of()) is .Err(_)
 
@@ -2225,10 +2228,17 @@ test "wr_plan_cc resolves or rejects -arch against effective target" {
     }
     assert pt_strs_eq(x_alias.view_of(), want_x64_lin.view_of())
 
-    // Unsupported Windows triples are rejected across CLI, BB_CC_TARGET, and BB_CC_EXTRA.
+    // Lowered MSVC seed shards keep an explicit target even on Linux.
     let plain: Vec<str> = ["-c", "input.ll", "-o", "out.o"]
-    let win_cli: Vec<str> = ["-c", "--target=x86_64-pc-windows-msvc", "input.ll", "-o", "out.o"]
-    assert wr_plan_cc(win_cli.view_of(), "", "", "") is .Reject(_)
+    let win_cli: Vec<str> = ["-c", "--target=x86_64-pc-windows-msvc", "input.ll", "-o", "out.o",
+                             "-fms-runtime-lib=dll", "-mno-incremental-linker-compatible"]
+    let .Compile { ll_file: _, opt: _, bb_args: win_args } = wr_plan_cc(win_cli.view_of(), "", "", "") else {
+        assert false
+        return
+    }
+    let want_win: Vec<str> = ["compile", "input.ll", "-o", "out.o", "-O2", "--target", WR_WIN64]
+    assert pt_strs_eq(win_args.view_of(), want_win.view_of())
+    assert wr_plan_cc(win_cli.view_of(), "x86_64-linux", "", "") is .Reject(_)
     assert wr_plan_cc(plain.view_of(), "x86_64-pc-windows-gnu", "", "") is .Reject(_)
     assert wr_plan_cc(plain.view_of(), "", "", "--target=aarch64-pc-windows-msvc") is .Reject(_)
 }

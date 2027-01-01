@@ -239,6 +239,19 @@ pub fn LtoMerger.finish(move mg: LtoMerger) -> backend.ir.Module fails { Error }
         }
     }
     let m = mg.module
+    // Blood can import the address of a C callback as an opaque external
+    // global in a different shard. The address still resolves by COFF name.
+    // Keep the definition externally visible through whole-program DCE.
+    if backend.ir.TargetAbi.from_triple(m.triple) == .Some(.X64Windows) {
+        for gi in 0..m.globals.len() {
+            if m.globals[gi].tls || !(m.globals[gi].init is .Extern) { continue }
+            let .Some(fid) = m.find_func(m.globals[gi].name) else { continue }
+            let fi = fid.idx()
+            if !m.funcs[fi].linkage.is_local() && m.funcs[fi].body is .Some(_) {
+                lto_or_func_attrs(mut m, fi, backend.ir.FATTR_RETAINED)
+            }
+        }
+    }
     lto_coerce_call_sigs(mut m)?
     m
 }

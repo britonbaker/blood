@@ -6,6 +6,7 @@ pub fn write_object(img: Image) -> Vec<u8> fails { Error } {
             let out = write_elf64(img)?
             out
         }
+        .Coff64 => write_coff64(img)?,
         .MachO64 => {
             let out = write_macho64(img)?
             out
